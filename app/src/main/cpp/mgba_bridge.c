@@ -1,0 +1,628 @@
+#include "mgba_bridge.h"
+
+#include <android/log.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <mgba/core/config.h>
+#include <mgba/core/core.h>
+#include <mgba/core/interface.h>
+#include <mgba/core/log.h>
+#include <mgba/core/serialize.h>
+#include <mgba/core/version.h>
+#include <mgba/gba/interface.h>
+#include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/savedata.h>
+#include <mgba/internal/gb/gb.h>
+#include <mgba/internal/gb/mbc.h>
+#include <mgba-util/audio-buffer.h>
+#include <mgba-util/audio-resampler.h>
+#include <mgba-util/vfs.h>
+
+#define LOG_TAG "mGBA-Bridge"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+struct MgbaBridge {
+    struct mCore* core;
+    struct mCoreCallbacks callbacks;
+    struct mAVStream avStream;
+
+    pthread_mutex_t videoMutex;
+    mColor* workBuffer;     // Written by core->runFrame
+    uint32_t* frontBuffer;  // Read by GL renderer / thumbnail capture
+
+    struct mAudioBuffer resampledBuffer;
+    struct mAudioResampler resampler;
+    unsigned lastSourceRate;
+    bool audioInit;
+
+    unsigned width;
+    unsigned height;
+    int platform;
+    int sampleRate;
+    bool loaded;
+    bool hasSaveFile;
+    char savePath[1024];
+    char lastError[256];
+
+    atomic_bool saveDirtyFlag;
+};
+
+static struct mLogger g_logger;
+static bool g_loggerInstalled = false;
+
+static void android_log_handler(struct mLogger* logger, int category, enum mLogLevel level,
+                                const char* format, va_list args) {
+    (void) logger;
+    int prio = ANDROID_LOG_INFO;
+    switch (level) {
+        case mLOG_FATAL:
+        case mLOG_ERROR:
+            prio = ANDROID_LOG_ERROR;
+            break;
+        case mLOG_WARN:
+            prio = ANDROID_LOG_WARN;
+            break;
+        case mLOG_DEBUG:
+        case mLOG_STUB:
+            prio = ANDROID_LOG_DEBUG;
+            break;
+        default:
+            prio = ANDROID_LOG_INFO;
+            break;
+    }
+    char msg[512];
+    vsnprintf(msg, sizeof(msg), format, args);
+    __android_log_print(prio, LOG_TAG, "[%s] %s", mLogCategoryName(category), msg);
+}
+
+static void ensure_logger_installed(void) {
+    if (!g_loggerInstalled) {
+        memset(&g_logger, 0, sizeof(g_logger));
+        g_logger.log = android_log_handler;
+        mLogSetDefaultLogger(&g_logger);
+        g_loggerInstalled = true;
+    }
+}
+
+static void on_savedata_updated(void* context) {
+    MgbaBridge* bridge = (MgbaBridge*) context;
+    if (bridge) {
+        atomic_store(&bridge->saveDirtyFlag, true);
+    }
+}
+
+static void set_error(MgbaBridge* bridge, const char* msg) {
+    if (!bridge) return;
+    snprintf(bridge->lastError, sizeof(bridge->lastError), "%s", msg ? msg : "Unknown error");
+    LOGE("%s", bridge->lastError);
+}
+
+static void sync_audio_source_rate(MgbaBridge* bridge, unsigned srcRate) {
+    if (!bridge || !bridge->core || !bridge->audioInit || srcRate == 0 || bridge->sampleRate <= 0) return;
+    if (bridge->lastSourceRate == srcRate && bridge->resampler.source != NULL) return;
+    struct mAudioBuffer* src = bridge->core->getAudioBuffer(bridge->core);
+    if (!src) return;
+    mAudioResamplerSetDestination(&bridge->resampler, &bridge->resampledBuffer, (double) bridge->sampleRate);
+    mAudioResamplerSetSource(&bridge->resampler, src, (double) srcRate, true);
+    unsigned prev = bridge->lastSourceRate;
+    bridge->lastSourceRate = srcRate;
+    LOGI("Audio resampler rate: %u Hz -> %u Hz (out %d Hz)", prev, srcRate, bridge->sampleRate);
+}
+
+static void configure_audio_rates(MgbaBridge* bridge) {
+    if (!bridge || !bridge->core || !bridge->audioInit) return;
+    bridge->lastSourceRate = 0;
+    unsigned srcRate = bridge->core->audioSampleRate(bridge->core);
+    sync_audio_source_rate(bridge, srcRate);
+}
+
+static void on_audio_rate_changed(struct mAVStream* stream, unsigned rate) {
+    // mAVStream is embedded inside MgbaBridge.
+    MgbaBridge* bridge = (MgbaBridge*) ((char*) stream - offsetof(MgbaBridge, avStream));
+    sync_audio_source_rate(bridge, rate);
+}
+
+static bool detect_rtc(const MgbaBridge* bridge) {
+    if (!bridge || !bridge->core || !bridge->loaded) return false;
+    if (bridge->platform == MGBA_PLATFORM_GBA) {
+        const struct GBA* gba = (const struct GBA*) bridge->core->board;
+        return gba && (gba->memory.hw.devices & HW_RTC) != 0;
+    } else if (bridge->platform == MGBA_PLATFORM_GB) {
+        const struct GB* gb = (const struct GB*) bridge->core->board;
+        if (!gb) return false;
+        return gb->memory.mbcType == GB_MBC3_RTC ||
+               gb->memory.mbcType == GB_HuC3 ||
+               gb->memory.mbcType == GB_TAMA5;
+    }
+    return false;
+}
+
+MgbaBridge* mgba_bridge_create(void) {
+    ensure_logger_installed();
+    MgbaBridge* bridge = (MgbaBridge*) calloc(1, sizeof(MgbaBridge));
+    if (!bridge) return NULL;
+
+    pthread_mutex_init(&bridge->videoMutex, NULL);
+    bridge->workBuffer = (mColor*) calloc(MGBA_BRIDGE_MAX_WIDTH * MGBA_BRIDGE_MAX_HEIGHT, sizeof(mColor));
+    bridge->frontBuffer = (uint32_t*) calloc(MGBA_BRIDGE_MAX_WIDTH * MGBA_BRIDGE_MAX_HEIGHT, sizeof(uint32_t));
+    if (!bridge->workBuffer || !bridge->frontBuffer) {
+        mgba_bridge_destroy(bridge);
+        return NULL;
+    }
+
+    bridge->platform = MGBA_PLATFORM_NONE;
+    bridge->sampleRate = MGBA_BRIDGE_AUDIO_RATE;
+    mAudioBufferInit(&bridge->resampledBuffer, 8192, 2);
+    mAudioResamplerInit(&bridge->resampler, mINTERPOLATOR_SINC);
+    mAudioResamplerSetDestination(&bridge->resampler, &bridge->resampledBuffer, (double) bridge->sampleRate);
+    bridge->audioInit = true;
+    atomic_init(&bridge->saveDirtyFlag, false);
+    return bridge;
+}
+
+void mgba_bridge_destroy(MgbaBridge* bridge) {
+    if (!bridge) return;
+    mgba_bridge_unload_rom(bridge);
+    if (bridge->audioInit) {
+        mAudioResamplerDeinit(&bridge->resampler);
+        mAudioBufferDeinit(&bridge->resampledBuffer);
+        bridge->audioInit = false;
+    }
+    free(bridge->workBuffer);
+    free(bridge->frontBuffer);
+    pthread_mutex_destroy(&bridge->videoMutex);
+    free(bridge);
+}
+
+static bool load_rom_vf(
+    MgbaBridge* bridge,
+    struct VFile* romVf,
+    const char* savePath,
+    const char* biosPath,
+    bool useBios,
+    bool skipBios,
+    int sampleRate
+) {
+    if (!bridge || !romVf) {
+        if (romVf) romVf->close(romVf);
+        set_error(bridge, "Could not open ROM file");
+        return false;
+    }
+
+    bridge->lastError[0] = '\0';
+    bridge->sampleRate = sampleRate > 0 ? sampleRate : MGBA_BRIDGE_AUDIO_RATE;
+
+    struct mCore* core = mCoreFindVF(romVf);
+    if (!core) {
+        romVf->close(romVf);
+        set_error(bridge, "Unsupported or corrupted ROM file");
+        return false;
+    }
+
+    if (!core->init(core)) {
+        romVf->close(romVf);
+        core->deinit(core);
+        set_error(bridge, "Failed to initialize mGBA core");
+        return false;
+    }
+
+    mCoreInitConfig(core, "android");
+
+    // Live system wall-clock RTC (matches desktop mGBA default behavior).
+    core->rtc.override = RTC_NO_OVERRIDE;
+
+    struct mCoreOptions opts = {
+        .useBios = useBios,
+        .skipBios = skipBios,
+        .logLevel = mLOG_WARN | mLOG_ERROR | mLOG_FATAL,
+        .rewindEnable = false,
+        .audioBuffers = 4096,
+        .sampleRate = (unsigned) bridge->sampleRate,
+        .volume = 0x100,
+        .mute = false,
+    };
+    if (biosPath && biosPath[0] != '\0' && useBios) {
+        opts.bios = strdup(biosPath);
+    }
+    mCoreConfigLoadDefaults(&core->config, &opts);
+    // Match desktop mGBA's safe idle-loop detection for full accuracy and lower CPU usage.
+    mCoreConfigSetDefaultValue(&core->config, "idleOptimization", "detect");
+    // mCoreLoadForeignConfig maps config defaults into core->opts (volume, mute, BIOS flags, etc.)
+    // before invoking core->loadConfig(). Calling core->loadConfig() directly leaves masterVolume=0!
+    mCoreLoadForeignConfig(core, &core->config);
+    if (opts.bios) {
+        free(opts.bios);
+    }
+    core->setAudioBufferSize(core, 4096);
+
+    // Explicitly attach valid GBA BIOS if requested and provided.
+    enum mPlatform platform = core->platform(core);
+    if (platform == mPLATFORM_GBA && useBios && biosPath && biosPath[0] != '\0') {
+        struct VFile* biosVf = VFileOpen(biosPath, O_RDONLY);
+        if (biosVf) {
+            if (GBAIsBIOS(biosVf)) {
+                if (!core->loadBIOS(core, biosVf, 0)) {
+                    LOGW("loadBIOS returned false for %s", biosPath);
+                    biosVf->close(biosVf);
+                } else {
+                    LOGI("Loaded GBA BIOS from %s (skipBios=%d)", biosPath, skipBios ? 1 : 0);
+                }
+            } else {
+                LOGW("Provided BIOS file failed GBAIsBIOS check: %s", biosPath);
+                biosVf->close(biosVf);
+            }
+        } else {
+            LOGW("Failed to open GBA BIOS file: %s", biosPath);
+        }
+    }
+
+    memset(bridge->workBuffer, 0, MGBA_BRIDGE_MAX_WIDTH * MGBA_BRIDGE_MAX_HEIGHT * sizeof(mColor));
+    memset(bridge->frontBuffer, 0, MGBA_BRIDGE_MAX_WIDTH * MGBA_BRIDGE_MAX_HEIGHT * sizeof(uint32_t));
+    core->setVideoBuffer(core, bridge->workBuffer, MGBA_BRIDGE_MAX_WIDTH);
+
+    if (!core->loadROM(core, romVf)) {
+        romVf->close(romVf);
+        core->deinit(core);
+        set_error(bridge, "Failed to load ROM into mGBA core");
+        return false;
+    }
+
+    // Attach writable .sav file (handles SRAM/Flash/EEPROM + RTC footer identically to desktop mGBA).
+    bridge->hasSaveFile = false;
+    bridge->savePath[0] = '\0';
+    if (savePath && savePath[0] != '\0') {
+        struct VFile* saveVf = VFileOpen(savePath, O_CREAT | O_RDWR);
+        if (saveVf) {
+            if (core->loadSave(core, saveVf)) {
+                snprintf(bridge->savePath, sizeof(bridge->savePath), "%s", savePath);
+                bridge->hasSaveFile = true;
+            } else {
+                LOGW("core->loadSave returned false for %s", savePath);
+                saveVf->close(saveVf);
+            }
+        } else {
+            LOGW("Could not open/create save file %s", savePath);
+        }
+    }
+
+    memset(&bridge->callbacks, 0, sizeof(bridge->callbacks));
+    bridge->callbacks.context = bridge;
+    bridge->callbacks.savedataUpdated = on_savedata_updated;
+    core->addCoreCallbacks(core, &bridge->callbacks);
+
+    memset(&bridge->avStream, 0, sizeof(bridge->avStream));
+    bridge->avStream.audioRateChanged = on_audio_rate_changed;
+    core->setAVStream(core, &bridge->avStream);
+
+    bridge->core = core;
+    bridge->platform = (int) platform;
+    unsigned w = 0, h = 0;
+    core->currentVideoSize(core, &w, &h);
+    bridge->width = w > 0 ? w : (platform == mPLATFORM_GBA ? 240 : 160);
+    bridge->height = h > 0 ? h : (platform == mPLATFORM_GBA ? 160 : 144);
+    bridge->loaded = true;
+    atomic_store(&bridge->saveDirtyFlag, false);
+
+    core->reset(core);
+    configure_audio_rates(bridge);
+
+    LOGI("ROM loaded: platform=%d %ux%u rtc=%d vol=%d mute=%d save=%s",
+         bridge->platform, bridge->width, bridge->height,
+         detect_rtc(bridge) ? 1 : 0,
+         core->opts.volume, core->opts.mute ? 1 : 0,
+         bridge->hasSaveFile ? bridge->savePath : "(none)");
+    return true;
+}
+
+bool mgba_bridge_load_rom(
+    MgbaBridge* bridge,
+    const char* romPath,
+    const char* savePath,
+    const char* biosPath,
+    bool useBios,
+    bool skipBios,
+    int sampleRate
+) {
+    if (!bridge || !romPath || romPath[0] == '\0') {
+        set_error(bridge, "Invalid ROM path");
+        return false;
+    }
+    mgba_bridge_unload_rom(bridge);
+    struct VFile* romVf = VFileOpen(romPath, O_RDONLY);
+    return load_rom_vf(bridge, romVf, savePath, biosPath, useBios, skipBios, sampleRate);
+}
+
+bool mgba_bridge_load_rom_fd(
+    MgbaBridge* bridge,
+    int romFd,
+    const char* savePath,
+    const char* biosPath,
+    bool useBios,
+    bool skipBios,
+    int sampleRate
+) {
+    if (!bridge || romFd < 0) {
+        if (romFd >= 0) close(romFd);
+        set_error(bridge, "Invalid ROM file descriptor");
+        return false;
+    }
+    mgba_bridge_unload_rom(bridge);
+    // VFileFromFD takes ownership of romFd and closes it on error or VFile->close().
+    struct VFile* romVf = VFileFromFD(romFd);
+    return load_rom_vf(bridge, romVf, savePath, biosPath, useBios, skipBios, sampleRate);
+}
+
+void mgba_bridge_unload_rom(MgbaBridge* bridge) {
+    if (!bridge || !bridge->core) return;
+    bridge->core->setAVStream(bridge->core, NULL);
+    if (bridge->audioInit) {
+        mAudioResamplerSetSource(&bridge->resampler, NULL, 0, true);
+        mAudioBufferClear(&bridge->resampledBuffer);
+        bridge->lastSourceRate = 0;
+    }
+    if (bridge->loaded) {
+        mgba_bridge_flush_save(bridge);
+        bridge->core->unloadROM(bridge->core);
+    }
+    bridge->core->clearCoreCallbacks(bridge->core);
+    mCoreConfigDeinit(&bridge->core->config);
+    bridge->core->deinit(bridge->core);
+    bridge->core = NULL;
+    bridge->loaded = false;
+    bridge->hasSaveFile = false;
+    bridge->platform = MGBA_PLATFORM_NONE;
+    bridge->width = 0;
+    bridge->height = 0;
+    bridge->savePath[0] = '\0';
+}
+
+bool mgba_bridge_is_loaded(const MgbaBridge* bridge) {
+    return bridge && bridge->loaded && bridge->core != NULL;
+}
+
+void mgba_bridge_reset(MgbaBridge* bridge) {
+    if (!mgba_bridge_is_loaded(bridge)) return;
+    bridge->core->reset(bridge->core);
+    configure_audio_rates(bridge);
+}
+
+void mgba_bridge_set_keys(MgbaBridge* bridge, uint32_t keys) {
+    if (!mgba_bridge_is_loaded(bridge)) return;
+    bridge->core->setKeys(bridge->core, keys);
+}
+
+void mgba_bridge_run_frame(MgbaBridge* bridge) {
+    if (!mgba_bridge_is_loaded(bridge)) return;
+    bridge->core->runFrame(bridge->core);
+
+    unsigned h = bridge->height;
+    pthread_mutex_lock(&bridge->videoMutex);
+#ifdef COLOR_16_BIT
+    unsigned w = bridge->width;
+    for (unsigned y = 0; y < h; ++y) {
+        const mColor* srcRow = bridge->workBuffer + (y * MGBA_BRIDGE_MAX_WIDTH);
+        uint32_t* dstRow = bridge->frontBuffer + (y * MGBA_BRIDGE_MAX_WIDTH);
+        for (unsigned x = 0; x < w; ++x) {
+            mColor c = srcRow[x];
+            uint32_t r = M_R8(c);
+            uint32_t g = M_G8(c);
+            uint32_t b = M_B8(c);
+            dstRow[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+        }
+    }
+#else
+    // mGBA 32-bit mColor is XBGR8 (GL_RGBA byte order). Shader forces alpha=1.0;
+    // copy_video_rgba forces alpha=0xFF for PNG thumbnails. Single memcpy is SIMD-fast.
+    memcpy(bridge->frontBuffer, bridge->workBuffer, (size_t) h * MGBA_BRIDGE_MAX_WIDTH * sizeof(uint32_t));
+#endif
+    pthread_mutex_unlock(&bridge->videoMutex);
+}
+
+int mgba_bridge_read_audio(MgbaBridge* bridge, int16_t* outSamples, int maxFrames) {
+    if (!mgba_bridge_is_loaded(bridge) || !bridge->audioInit || !outSamples || maxFrames <= 0) return 0;
+
+    // Always match current hardware sample rate (e.g. GBA SOUNDBIAS 32768 -> 65536 Hz).
+    unsigned srcRate = bridge->core->audioSampleRate(bridge->core);
+    sync_audio_source_rate(bridge, srcRate);
+
+    mAudioResamplerProcess(&bridge->resampler);
+    size_t avail = mAudioBufferAvailable(&bridge->resampledBuffer);
+    if (avail == 0) return 0;
+
+    size_t toRead = avail < (size_t) maxFrames ? avail : (size_t) maxFrames;
+    return (int) mAudioBufferRead(&bridge->resampledBuffer, outSamples, toRead);
+}
+
+void mgba_bridge_clear_audio(MgbaBridge* bridge) {
+    if (!mgba_bridge_is_loaded(bridge)) return;
+    struct mAudioBuffer* src = bridge->core->getAudioBuffer(bridge->core);
+    if (src) mAudioBufferClear(src);
+    if (bridge->audioInit) mAudioBufferClear(&bridge->resampledBuffer);
+}
+
+bool mgba_bridge_flush_save(MgbaBridge* bridge) {
+    if (!mgba_bridge_is_loaded(bridge)) return false;
+
+    bool flushed = false;
+    if (bridge->platform == MGBA_PLATFORM_GBA) {
+        struct GBA* gba = (struct GBA*) bridge->core->board;
+        if (gba && gba->memory.savedata.vf) {
+            struct GBASavedata* sd = &gba->memory.savedata;
+            if (sd->maskWriteback) {
+                GBASavedataUnmask(sd);
+            }
+            if ((sd->mapMode & MAP_WRITE) && sd->data) {
+                size_t size = GBASavedataSize(sd);
+                if (size > 0 && sd->vf->sync(sd->vf, sd->data, size)) {
+                    GBASavedataRTCWrite(sd);
+                    sd->dirty = 0;
+                    flushed = true;
+                } else if (size == 0 && (gba->memory.hw.devices & HW_RTC)) {
+                    GBASavedataRTCWrite(sd);
+                    sd->dirty = 0;
+                    flushed = true;
+                }
+            }
+        }
+    } else if (bridge->platform == MGBA_PLATFORM_GB) {
+        struct GB* gb = (struct GB*) bridge->core->board;
+        if (gb && gb->sramVf) {
+            if (gb->sramMaskWriteback) {
+                GBSavedataUnmask(gb);
+            }
+            if (gb->memory.mbcType == GB_MBC3_RTC) {
+                GBMBCRTCWrite(gb);
+            } else if (gb->memory.mbcType == GB_HuC3) {
+                GBMBCHuC3Write(gb);
+            } else if (gb->memory.mbcType == GB_TAMA5) {
+                GBMBCTAMA5Write(gb);
+            }
+            if (gb->sramVf == gb->sramRealVf && gb->memory.sram && gb->sramSize > 0) {
+                if (gb->sramVf->sync(gb->sramVf, gb->memory.sram, gb->sramSize)) {
+                    gb->sramDirty = 0;
+                    flushed = true;
+                }
+            } else if (gb->memory.mbcType == GB_MBC3_RTC ||
+                       gb->memory.mbcType == GB_HuC3 ||
+                       gb->memory.mbcType == GB_TAMA5) {
+                gb->sramDirty = 0;
+                flushed = true;
+            }
+        }
+    }
+
+    if (flushed) {
+        atomic_store(&bridge->saveDirtyFlag, false);
+        LOGI("Flushed battery save & RTC to %s", bridge->savePath);
+    }
+    return flushed;
+}
+
+bool mgba_bridge_consume_save_dirty(MgbaBridge* bridge) {
+    if (!bridge) return false;
+    return atomic_exchange(&bridge->saveDirtyFlag, false);
+}
+
+bool mgba_bridge_save_state(MgbaBridge* bridge, const char* statePath) {
+    if (!mgba_bridge_is_loaded(bridge) || !statePath || statePath[0] == '\0') return false;
+    struct VFile* vf = VFileOpen(statePath, O_CREAT | O_TRUNC | O_RDWR);
+    if (!vf) {
+        set_error(bridge, "Could not open save state file for writing");
+        return false;
+    }
+    int flags = SAVESTATE_SAVEDATA | SAVESTATE_RTC | SAVESTATE_METADATA;
+    bool ok = mCoreSaveStateNamed(bridge->core, vf, flags);
+    vf->close(vf);
+    if (!ok) {
+        set_error(bridge, "Failed to serialize save state");
+    }
+    return ok;
+}
+
+bool mgba_bridge_load_state(MgbaBridge* bridge, const char* statePath) {
+    if (!mgba_bridge_is_loaded(bridge) || !statePath || statePath[0] == '\0') return false;
+    struct VFile* vf = VFileOpen(statePath, O_RDONLY);
+    if (!vf) {
+        set_error(bridge, "Save state file not found");
+        return false;
+    }
+    int flags = SAVESTATE_RTC | SAVESTATE_SAVEDATA;
+    bool ok = mCoreLoadStateNamed(bridge->core, vf, flags);
+    vf->close(vf);
+    if (ok) {
+        configure_audio_rates(bridge);
+    } else {
+        set_error(bridge, "Failed to load save state");
+    }
+    return ok;
+}
+
+bool mgba_bridge_copy_video_rgba(MgbaBridge* bridge, uint32_t* dst, int* outWidth, int* outHeight) {
+    if (!bridge || !dst || !bridge->loaded) return false;
+    pthread_mutex_lock(&bridge->videoMutex);
+    int w = (int) bridge->width;
+    int h = (int) bridge->height;
+    for (int y = 0; y < h; ++y) {
+        const uint32_t* srcRow = bridge->frontBuffer + (y * MGBA_BRIDGE_MAX_WIDTH);
+        uint32_t* dstRow = dst + (y * w);
+        for (int x = 0; x < w; ++x) {
+            dstRow[x] = srcRow[x] | 0xFF000000u;
+        }
+    }
+    pthread_mutex_unlock(&bridge->videoMutex);
+    if (outWidth) *outWidth = w;
+    if (outHeight) *outHeight = h;
+    return true;
+}
+
+const uint32_t* mgba_bridge_lock_video(MgbaBridge* bridge, int* outWidth, int* outHeight) {
+    if (!bridge || !bridge->loaded) return NULL;
+    pthread_mutex_lock(&bridge->videoMutex);
+    if (outWidth) *outWidth = (int) bridge->width;
+    if (outHeight) *outHeight = (int) bridge->height;
+    return bridge->frontBuffer;
+}
+
+void mgba_bridge_unlock_video(MgbaBridge* bridge) {
+    if (!bridge) return;
+    pthread_mutex_unlock(&bridge->videoMutex);
+}
+
+int mgba_bridge_get_platform(const MgbaBridge* bridge) {
+    return bridge ? bridge->platform : MGBA_PLATFORM_NONE;
+}
+
+int mgba_bridge_get_width(const MgbaBridge* bridge) {
+    return bridge ? (int) bridge->width : 0;
+}
+
+int mgba_bridge_get_height(const MgbaBridge* bridge) {
+    return bridge ? (int) bridge->height : 0;
+}
+
+double mgba_bridge_get_fps(const MgbaBridge* bridge) {
+    if (!mgba_bridge_is_loaded(bridge)) return 59.7275;
+    int32_t freq = bridge->core->frequency(bridge->core);
+    int32_t cycles = bridge->core->frameCycles(bridge->core);
+    if (freq > 0 && cycles > 0) {
+        return (double) freq / (double) cycles;
+    }
+    return 59.7275;
+}
+
+bool mgba_bridge_has_rtc(const MgbaBridge* bridge) {
+    return detect_rtc(bridge);
+}
+
+bool mgba_bridge_get_game_title(const MgbaBridge* bridge, char* out, size_t outSize) {
+    if (!mgba_bridge_is_loaded(bridge) || !out || outSize == 0) return false;
+    struct mGameInfo info = {0};
+    bridge->core->getGameInfo(bridge->core, &info);
+    snprintf(out, outSize, "%s", info.title);
+    return true;
+}
+
+bool mgba_bridge_get_game_code(const MgbaBridge* bridge, char* out, size_t outSize) {
+    if (!mgba_bridge_is_loaded(bridge) || !out || outSize == 0) return false;
+    struct mGameInfo info = {0};
+    bridge->core->getGameInfo(bridge->core, &info);
+    snprintf(out, outSize, "%s", info.code);
+    return true;
+}
+
+const char* mgba_bridge_get_last_error(const MgbaBridge* bridge) {
+    return bridge ? bridge->lastError : "Bridge is null";
+}
+
+void mgba_bridge_get_version(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    snprintf(out, outSize, "%s", projectVersion);
+}
