@@ -33,9 +33,11 @@ set(BUILD_GLES2 OFF CACHE BOOL "" FORCE)
 set(BUILD_GLES3 OFF CACHE BOOL "" FORCE)
 set(BUILD_LTO OFF CACHE BOOL "" FORCE)
 
-# Keep emulation at full speed on ARM64 devices; enable ThinLTO for Release builds only.
+# Keep emulation at full speed on ARM64 devices; enable ThinLTO for Debug and Release builds.
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O2")
+    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O3 -flto=thin")
+    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O3 -flto=thin")
+    set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -flto=thin")
 elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -flto=thin")
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -flto=thin")
