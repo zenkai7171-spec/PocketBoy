@@ -4,21 +4,50 @@
 #include <string>
 
 #include "mgba_bridge.h"
+#include "oboe_audio.h"
+
+struct NativeSession {
+    static constexpr int kAudioScratchFrames = 4096;
+
+    MgbaBridge* bridge = nullptr;
+    OboeAudioOutput audio;
+    int16_t audioScratch[kAudioScratchFrames * 2]{};
+    int pendingAudioFrames = 0;
+
+    NativeSession() : bridge(mgba_bridge_create()) {}
+    ~NativeSession() {
+        audio.close();
+        if (bridge) {
+            mgba_bridge_destroy(bridge);
+            bridge = nullptr;
+        }
+    }
+};
+
+static NativeSession* fromSession(jlong handle) {
+    return reinterpret_cast<NativeSession*>(handle);
+}
 
 static MgbaBridge* fromHandle(jlong handle) {
-    return reinterpret_cast<MgbaBridge*>(handle);
+    NativeSession* s = fromSession(handle);
+    return s ? s->bridge : nullptr;
 }
 
 extern "C" {
 
 JNIEXPORT jlong JNICALL
 Java_com_mgba_android_emu_MgbaNative_nativeCreate(JNIEnv*, jobject) {
-    return reinterpret_cast<jlong>(mgba_bridge_create());
+    auto* session = new NativeSession();
+    if (!session->bridge) {
+        delete session;
+        return 0L;
+    }
+    return reinterpret_cast<jlong>(session);
 }
 
 JNIEXPORT void JNICALL
 Java_com_mgba_android_emu_MgbaNative_nativeDestroy(JNIEnv*, jobject, jlong handle) {
-    mgba_bridge_destroy(fromHandle(handle));
+    delete fromSession(handle);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -91,7 +120,12 @@ Java_com_mgba_android_emu_MgbaNative_nativeLoadRomFd(
 
 JNIEXPORT void JNICALL
 Java_com_mgba_android_emu_MgbaNative_nativeUnloadRom(JNIEnv*, jobject, jlong handle) {
-    mgba_bridge_unload_rom(fromHandle(handle));
+    NativeSession* session = fromSession(handle);
+    if (!session) return;
+    session->audio.pause();
+    session->audio.clear();
+    session->pendingAudioFrames = 0;
+    mgba_bridge_unload_rom(session->bridge);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -101,7 +135,11 @@ Java_com_mgba_android_emu_MgbaNative_nativeIsLoaded(JNIEnv*, jobject, jlong hand
 
 JNIEXPORT void JNICALL
 Java_com_mgba_android_emu_MgbaNative_nativeReset(JNIEnv*, jobject, jlong handle) {
-    mgba_bridge_reset(fromHandle(handle));
+    NativeSession* session = fromSession(handle);
+    if (!session) return;
+    mgba_bridge_reset(session->bridge);
+    session->audio.clear();
+    session->pendingAudioFrames = 0;
 }
 
 JNIEXPORT void JNICALL
@@ -136,7 +174,67 @@ Java_com_mgba_android_emu_MgbaNative_nativeReadAudio(
 
 JNIEXPORT void JNICALL
 Java_com_mgba_android_emu_MgbaNative_nativeClearAudio(JNIEnv*, jobject, jlong handle) {
-    mgba_bridge_clear_audio(fromHandle(handle));
+    NativeSession* session = fromSession(handle);
+    if (!session) return;
+    mgba_bridge_clear_audio(session->bridge);
+    session->audio.clear();
+    session->pendingAudioFrames = 0;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeStartAudio(JNIEnv*, jobject, jlong handle) {
+    NativeSession* session = fromSession(handle);
+    if (!session) return JNI_FALSE;
+    return session->audio.start() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativePauseAudio(JNIEnv*, jobject, jlong handle) {
+    NativeSession* session = fromSession(handle);
+    if (!session) return;
+    session->audio.pause();
+    session->pendingAudioFrames = 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetAudioMuted(JNIEnv*, jobject, jlong handle, jboolean muted) {
+    NativeSession* session = fromSession(handle);
+    if (!session) return;
+    session->audio.setMuted(muted == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeProduceAudio(JNIEnv*, jobject, jlong handle, jboolean mute) {
+    NativeSession* session = fromSession(handle);
+    if (!session || !session->bridge) return 0;
+    if (mute == JNI_TRUE) {
+        mgba_bridge_clear_audio(session->bridge);
+        session->pendingAudioFrames = 0;
+        return 0;
+    }
+    int frames = mgba_bridge_read_audio(
+        session->bridge,
+        session->audioScratch,
+        NativeSession::kAudioScratchFrames
+    );
+    session->pendingAudioFrames = frames > 0 ? frames : 0;
+    return static_cast<jint>(session->pendingAudioFrames);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeFlushAudioToOboe(
+    JNIEnv*,
+    jobject,
+    jlong handle,
+    jboolean blocking
+) {
+    NativeSession* session = fromSession(handle);
+    if (!session) return JNI_FALSE;
+    const int frames = session->pendingAudioFrames;
+    session->pendingAudioFrames = 0;
+    return session->audio.writeFrames(session->audioScratch, frames, blocking == JNI_TRUE)
+        ? JNI_TRUE
+        : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -161,11 +259,15 @@ Java_com_mgba_android_emu_MgbaNative_nativeSaveState(JNIEnv* env, jobject, jlong
 
 JNIEXPORT jboolean JNICALL
 Java_com_mgba_android_emu_MgbaNative_nativeLoadState(JNIEnv* env, jobject, jlong handle, jstring path) {
-    MgbaBridge* bridge = fromHandle(handle);
-    if (!bridge || !path) return JNI_FALSE;
+    NativeSession* session = fromSession(handle);
+    if (!session || !session->bridge || !path) return JNI_FALSE;
     const char* pathC = env->GetStringUTFChars(path, nullptr);
-    bool ok = mgba_bridge_load_state(bridge, pathC);
+    bool ok = mgba_bridge_load_state(session->bridge, pathC);
     env->ReleaseStringUTFChars(path, pathC);
+    if (ok) {
+        session->audio.clear();
+        session->pendingAudioFrames = 0;
+    }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 

@@ -68,6 +68,12 @@ class MgbaNative {
     fun readAudio(outSamples: ShortArray, maxFrames: Int): Int =
         if (handle != 0L) nativeReadAudio(handle, outSamples, maxFrames) else 0
     fun clearAudio() { if (handle != 0L) nativeClearAudio(handle) }
+    fun startAudio(): Boolean = handle != 0L && nativeStartAudio(handle)
+    fun pauseAudio() { if (handle != 0L) nativePauseAudio(handle) }
+    fun setAudioMuted(muted: Boolean) { if (handle != 0L) nativeSetAudioMuted(handle, muted) }
+    fun produceAudio(mute: Boolean): Int = if (handle != 0L) nativeProduceAudio(handle, mute) else 0
+    fun flushAudioToOboe(blocking: Boolean): Boolean =
+        handle != 0L && nativeFlushAudioToOboe(handle, blocking)
     fun flushSave(): Boolean = handle != 0L && nativeFlushSave(handle)
     fun consumeSaveDirty(): Boolean = handle != 0L && nativeConsumeSaveDirty(handle)
     fun saveState(path: String): Boolean = handle != 0L && nativeSaveState(handle, path)
@@ -111,6 +117,11 @@ class MgbaNative {
     private external fun nativeRunFrame(handle: Long)
     private external fun nativeReadAudio(handle: Long, outSamples: ShortArray, maxFrames: Int): Int
     private external fun nativeClearAudio(handle: Long)
+    private external fun nativeStartAudio(handle: Long): Boolean
+    private external fun nativePauseAudio(handle: Long)
+    private external fun nativeSetAudioMuted(handle: Long, muted: Boolean)
+    private external fun nativeProduceAudio(handle: Long, mute: Boolean): Int
+    private external fun nativeFlushAudioToOboe(handle: Long, blocking: Boolean): Boolean
     private external fun nativeFlushSave(handle: Long): Boolean
     private external fun nativeConsumeSaveDirty(handle: Long): Boolean
     private external fun nativeSaveState(handle: Long, path: String): Boolean

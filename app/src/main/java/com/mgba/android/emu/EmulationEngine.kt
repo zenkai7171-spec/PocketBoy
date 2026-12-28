@@ -1,8 +1,5 @@
 package com.mgba.android.emu
 
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.os.Process
 import com.mgba.android.data.AppSettings
 import com.mgba.android.data.BiosManager
@@ -67,7 +64,6 @@ class EmulationEngine(
     private val fastForwardHold = AtomicBoolean(false)
 
     private var emuThread: Thread? = null
-    private var audioTrack: AudioTrack? = null
     private var debouncedSyncJob: Job? = null
     private var bannerClearJob: Job? = null
 
@@ -181,13 +177,16 @@ class EmulationEngine(
     }
 
     fun pauseLoop(flushAndSync: Boolean = true) {
-        val wasRunning = running.getAndSet(false)
+        running.getAndSet(false)
+        // Wake any blocking Oboe watermark wait immediately.
+        native.pauseAudio()
         val thread = emuThread
         emuThread = null
         if (thread != null && thread !== Thread.currentThread()) {
             runCatching { thread.join(600) }
         }
-        releaseAudio()
+        // Ensure stream remains paused if emuThread raced past its loop check.
+        native.pauseAudio()
         if (_status.value.isLoaded) {
             _status.value = _status.value.copy(isPaused = true)
             if (flushAndSync) {
@@ -371,7 +370,6 @@ class EmulationEngine(
     }
 
     private fun runEmulationLoop() {
-        val audioBuf = ShortArray(AUDIO_BUFFER_FRAMES * 2)
         val targetFps = synchronized(coreLock) { native.getFps() }.takeIf { it in 30.0..120.0 } ?: 59.7275
         val baseFrameNanos = (1_000_000_000.0 / targetFps).toLong()
 
@@ -380,8 +378,19 @@ class EmulationEngine(
         var fpsWarmupUntil = nextFrameTime + FPS_WARMUP_NANOS
         var fpsFrames = 0
         var smoothedFps = 0.0
-        var lastWasMuted = false
+        var lastWasMuted = true
         var lastWasFf = false
+
+        val initialSettings = settings.state.value
+        val initialMuted = !initialSettings.audioEnabled || (isFastForwardActive() && initialSettings.muteOnFastForward)
+        native.setAudioMuted(initialMuted)
+        if (!initialMuted && running.get()) {
+            native.startAudio()
+            lastWasMuted = false
+        } else {
+            native.pauseAudio()
+            lastWasMuted = true
+        }
 
         while (running.get()) {
             val s = settings.state.value
@@ -398,35 +407,40 @@ class EmulationEngine(
                 smoothedFps = 0.0
             }
 
-            var readFrames = 0
+            if (shouldMute != lastWasMuted) {
+                if (shouldMute) {
+                    native.setAudioMuted(true)
+                    native.pauseAudio()
+                } else {
+                    synchronized(coreLock) {
+                        native.clearAudio()
+                    }
+                    native.setAudioMuted(false)
+                    if (running.get()) {
+                        native.startAudio()
+                    }
+                }
+                lastWasMuted = shouldMute
+            }
+
+            var audioFrames = 0
             synchronized(coreLock) {
                 if (!native.isLoaded()) return
                 native.setKeys(keysMask.get())
                 native.runFrame()
-                readFrames = native.readAudio(audioBuf, AUDIO_BUFFER_FRAMES)
+                audioFrames = native.produceAudio(shouldMute)
                 if (native.consumeSaveDirty()) {
                     scheduleDebouncedSync()
                 }
             }
 
-            if (!shouldMute && readFrames > 0) {
-                val track = ensureAudioTrack()
-                if (track != null) {
-                    if (lastWasMuted || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        if (lastWasMuted) track.flush()
-                        track.play()
-                    }
-                    val mode = if (!isFf) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING
-                    val written = track.write(audioBuf, 0, readFrames * 2, mode)
-                    if (written < 0) {
-                        android.util.Log.w("mGBA-Audio", "AudioTrack.write error: $written")
-                    }
-                }
-            } else if (shouldMute && !lastWasMuted) {
-                audioTrack?.pause()
-                audioTrack?.flush()
+            // Push resampled frames directly from C++ into Oboe's lock-free ring buffer outside coreLock.
+            // Blocking watermark sync locks 1x unmuted speed to the 48 kHz DAC clock (~59.7275 Hz).
+            val dacPaced = if (!shouldMute && audioFrames > 0) {
+                native.flushAudioToOboe(blocking = !isFf)
+            } else {
+                false
             }
-            lastWasMuted = shouldMute
 
             frameListener?.invoke()
             val now = System.nanoTime()
@@ -449,9 +463,7 @@ class EmulationEngine(
                 fpsFrames = 0
             }
 
-            // When unmuted at 1x speed, blocking AudioTrack writes pace playback to the DAC clock.
-            // Use monotonic pacing only when muted or fast-forwarding to avoid DAC drift crackles.
-            if (!shouldMute && !isFf && audioTrack != null) {
+            if (dacPaced && !shouldMute && !isFf) {
                 nextFrameTime = System.nanoTime()
             } else if (ffMult != 0) {
                 val frameBudget = baseFrameNanos / ffMult.coerceAtLeast(1)
@@ -490,67 +502,8 @@ class EmulationEngine(
         }
     }
 
-    private fun buildAudioTrack(performanceMode: Int): AudioTrack? {
-        return runCatching {
-            val minBuf = AudioTrack.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_OUT_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-            if (minBuf <= 0) return null
-            val bufBytes = maxOf(minBuf * 2, SAMPLE_RATE / 15 * 4)
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(performanceMode)
-                .build()
-            if (track.state == AudioTrack.STATE_INITIALIZED) {
-                track
-            } else {
-                track.release()
-                null
-            }
-        }.getOrNull()
-    }
-
-    private fun ensureAudioTrack(): AudioTrack? {
-        audioTrack?.let { return it }
-        val track = buildAudioTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            ?: buildAudioTrack(AudioTrack.PERFORMANCE_MODE_NONE)
-        if (track == null) {
-            android.util.Log.e("mGBA-Audio", "Failed to initialize AudioTrack")
-            return null
-        }
-        track.play()
-        audioTrack = track
-        return track
-    }
-
-    private fun releaseAudio() {
-        runCatching {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.release()
-        }
-        audioTrack = null
-    }
-
     companion object {
         const val SAMPLE_RATE = 48000
-        private const val AUDIO_BUFFER_FRAMES = 4096
         private const val FPS_WINDOW_NANOS = 500_000_000L
         private const val FPS_WARMUP_NANOS = 300_000_000L
     }

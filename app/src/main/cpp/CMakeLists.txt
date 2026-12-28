@@ -48,12 +48,23 @@ endif()
 
 add_subdirectory("${MGBA_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/mgba" EXCLUDE_FROM_ALL)
 
+# Fetch Google Oboe for low-latency AAudio output (inherits -O3 and -flto=thin).
+include(FetchContent)
+FetchContent_Declare(
+    oboe
+    GIT_REPOSITORY https://github.com/google/oboe.git
+    GIT_TAG 1.11.2
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(oboe)
+
 # Match libmgba's internal ABI defines when accessing struct mCore / GB / GBA internals.
 get_target_property(MGBA_COMPILE_DEFS mgba COMPILE_DEFINITIONS)
 
 add_library(mgba_android SHARED
     mgba_bridge.c
     mgba_jni.cpp
+    oboe_audio.cpp
 )
 
 target_include_directories(mgba_android PRIVATE
@@ -61,6 +72,7 @@ target_include_directories(mgba_android PRIVATE
     "${MGBA_ROOT}/include"
     "${MGBA_ROOT}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/mgba/include"
+    "${oboe_SOURCE_DIR}/include"
 )
 
 if(MGBA_COMPILE_DEFS)
@@ -77,6 +89,7 @@ target_link_options(mgba_android PRIVATE "-Wl,-z,max-page-size=16384")
 
 target_link_libraries(mgba_android PRIVATE
     mgba
+    oboe
     android
     log
     GLESv2
