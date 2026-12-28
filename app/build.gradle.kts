@@ -13,8 +13,8 @@ android {
         applicationId = "com.rklabs.pocketboy"
         minSdk = 28 // Android 9+ (higher than Android 8 Oreo)
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
