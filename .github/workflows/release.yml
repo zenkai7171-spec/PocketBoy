@@ -1,0 +1,100 @@
+name: Build & Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Install Android SDK components
+        run: |
+          SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses > /dev/null || true
+          "$SDK_MANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.31.6"
+
+      - name: Build release APK (arm64-v8a)
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepare release artifacts
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          APK_NAME="PocketBoy-${TAG}-arm64-v8a.apk"
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          mkdir -p dist
+          cp "$SRC_APK" "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          SIZE_BYTES=$(stat -c%s "dist/${APK_NAME}")
+          SIZE_MB=$(awk -v b="$SIZE_BYTES" 'BEGIN { printf "%.1f MB", b / 1048576 }')
+          SHA256=$(awk '{ print $1 }' "dist/${APK_NAME}.sha256")
+          {
+            echo "tag=${TAG}"
+            echo "apk_name=${APK_NAME}"
+            echo "size_bytes=${SIZE_BYTES}"
+            echo "size_mb=${SIZE_MB}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          APK_NAME: ${{ steps.pkg.outputs.apk_name }}
+          SIZE_BYTES: ${{ steps.pkg.outputs.size_bytes }}
+          SIZE_MB: ${{ steps.pkg.outputs.size_mb }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          NOTES_FILE=$(mktemp)
+          cat <<EOF > "$NOTES_FILE"
+          Automated release build of **Pocket Boy** (${TAG}), a lightweight Kotlin + Jetpack Compose (Material 3) Android frontend powered by **libmgba 0.11.0**.
+
+          ### Build Details
+          - **Package ID:** \`com.rklabs.pocketboy\`
+          - **Requirements:** Android 9+ (\`minSdk 28\`), \`arm64-v8a\`
+          - **APK:** \`${APK_NAME}\` (${SIZE_MB} / \`${SIZE_BYTES}\` bytes, R8 + resource shrinking, 16 KB page-aligned)
+          - **SHA-256:** \`${SHA256}\`
+
+          > **Note:** Signed with the debug keystore for convenient sideloading. \`libmgba\` and this repository are licensed under **MPL-2.0**.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${APK_NAME}" "dist/${APK_NAME}.sha256" --clobber
+            gh release edit "$TAG" --title "Pocket Boy ${TAG}" --notes-file "$NOTES_FILE" --draft=false
+          else
+            gh release create "$TAG" "dist/${APK_NAME}" "dist/${APK_NAME}.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "Pocket Boy ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi
