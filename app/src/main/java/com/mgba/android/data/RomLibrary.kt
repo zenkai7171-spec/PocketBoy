@@ -415,12 +415,7 @@ class RomLibrary(
         }.getOrNull()
     }
 
-    private fun detectRomPlatform(lowerName: String): RomPlatform? = when {
-        lowerName.endsWith(".gba") || lowerName.endsWith(".agb") -> RomPlatform.GBA
-        lowerName.endsWith(".gbc") || lowerName.endsWith(".cgb") -> RomPlatform.GBC
-        lowerName.endsWith(".gb") || lowerName.endsWith(".dmg") -> RomPlatform.GB
-        else -> null
-    }
+    private fun detectRomPlatform(lowerName: String): RomPlatform? = detectPlatformByExtension(lowerName)
 
     private fun loadIndex(): List<RomEntry> {
         if (!indexFile.exists()) return emptyList()
@@ -516,5 +511,12 @@ class RomLibrary(
 
     companion object {
         private const val MAX_SCAN_DEPTH = 4
+
+        internal fun detectPlatformByExtension(lowerName: String): RomPlatform? = when {
+            lowerName.endsWith(".gba") || lowerName.endsWith(".agb") -> RomPlatform.GBA
+            lowerName.endsWith(".gbc") || lowerName.endsWith(".cgb") -> RomPlatform.GBC
+            lowerName.endsWith(".gb") || lowerName.endsWith(".dmg") -> RomPlatform.GB
+            else -> null
+        }
     }
 }

@@ -336,6 +336,13 @@ void mgba_bridge_destroy(MgbaBridge* bridge) {
     free(bridge);
 }
 
+static void close_pending_patch_fd(MgbaBridge* bridge) {
+    if (bridge && bridge->pendingPatchFd >= 0) {
+        close(bridge->pendingPatchFd);
+        bridge->pendingPatchFd = -1;
+    }
+}
+
 static bool load_rom_vf(
     MgbaBridge* bridge,
     struct VFile* romVf,
@@ -347,6 +354,7 @@ static bool load_rom_vf(
 ) {
     if (!bridge || !romVf) {
         if (romVf) romVf->close(romVf);
+        close_pending_patch_fd(bridge);
         set_error(bridge, "Could not open ROM file");
         return false;
     }
@@ -357,6 +365,7 @@ static bool load_rom_vf(
     struct mCore* core = mCoreFindVF(romVf);
     if (!core) {
         romVf->close(romVf);
+        close_pending_patch_fd(bridge);
         set_error(bridge, "Unsupported or corrupted ROM file");
         return false;
     }
@@ -364,6 +373,7 @@ static bool load_rom_vf(
     if (!core->init(core)) {
         romVf->close(romVf);
         core->deinit(core);
+        close_pending_patch_fd(bridge);
         set_error(bridge, "Failed to initialize mGBA core");
         return false;
     }
@@ -538,6 +548,7 @@ bool mgba_bridge_load_rom(
     int sampleRate
 ) {
     if (!bridge || !romPath || romPath[0] == '\0') {
+        close_pending_patch_fd(bridge);
         set_error(bridge, "Invalid ROM path");
         return false;
     }
@@ -557,6 +568,7 @@ bool mgba_bridge_load_rom_fd(
 ) {
     if (!bridge || romFd < 0) {
         if (romFd >= 0) close(romFd);
+        close_pending_patch_fd(bridge);
         set_error(bridge, "Invalid ROM file descriptor");
         return false;
     }

@@ -1127,9 +1127,9 @@ private fun SwitchRow(
             enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color(0xFF0D0B1E),
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                 checkedTrackColor = AccentViolet,
-                disabledCheckedThumbColor = Color(0xFF0D0B1E).copy(alpha = 0.6f),
+                disabledCheckedThumbColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.6f),
                 disabledCheckedTrackColor = AccentViolet.copy(alpha = 0.4f),
                 disabledUncheckedTrackColor = OutlineSubtle.copy(alpha = 0.5f),
             ),

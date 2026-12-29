@@ -57,13 +57,20 @@ class TouchLayoutStore(context: Context) {
         }.getOrDefault(emptyMap())
     }
 
+    fun getProfile(
+        console: TouchConsoleProfile,
+        isLandscape: Boolean,
+    ): Map<TouchControlId, ControlPlacement> {
+        val key = profileKey(console, isLandscape)
+        return getAllProfiles()[key] ?: emptyMap()
+    }
+
     fun getPlacement(
         console: TouchConsoleProfile,
         isLandscape: Boolean,
         controlId: TouchControlId,
     ): ControlPlacement {
-        val key = profileKey(console, isLandscape)
-        return getAllProfiles()[key]?.get(controlId) ?: ControlPlacement()
+        return getProfile(console, isLandscape)[controlId] ?: ControlPlacement()
     }
 
     fun savePlacement(
@@ -86,6 +93,31 @@ class TouchLayoutStore(context: Context) {
                 put("s", placement.scale.coerceIn(0.65f, 1.55f).toDouble())
             }
         )
+        root.put(key, pObj)
+        prefs.edit().putString(KEY_LAYOUTS, root.toString()).apply()
+    }
+
+    fun saveProfile(
+        console: TouchConsoleProfile,
+        isLandscape: Boolean,
+        placements: Map<TouchControlId, ControlPlacement>,
+    ) {
+        val key = profileKey(console, isLandscape)
+        val root = runCatching {
+            JSONObject(prefs.getString(KEY_LAYOUTS, "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+
+        val pObj = JSONObject()
+        for ((cid, p) in placements) {
+            pObj.put(
+                cid.name,
+                JSONObject().apply {
+                    put("ox", p.offsetXFraction.coerceIn(-0.48f, 0.48f).toDouble())
+                    put("oy", p.offsetYFraction.coerceIn(-0.48f, 0.48f).toDouble())
+                    put("s", p.scale.coerceIn(0.65f, 1.55f).toDouble())
+                }
+            )
+        }
         root.put(key, pObj)
         prefs.edit().putString(KEY_LAYOUTS, root.toString()).apply()
     }
