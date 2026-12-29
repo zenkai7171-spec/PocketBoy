@@ -82,7 +82,8 @@ class EmulationEngine(
     private val _frameCounter = MutableStateFlow(0L)
     val frameCounter: StateFlow<Long> = _frameCounter.asStateFlow()
 
-    private val keysMask = AtomicInteger(0)
+    private val touchKeysMask = AtomicInteger(0)
+    private val gamepadKeysMask = AtomicInteger(0)
     private val running = AtomicBoolean(false)
     private val fastForwardToggle = AtomicBoolean(false)
     private val fastForwardHold = AtomicBoolean(false)
@@ -197,10 +198,11 @@ class EmulationEngine(
         }
 
         romLibrary.markPlayed(entry.id, hasRtc = hasRtc, detectedPlatform = detectedPlat)
+        settings.setLastPlayedRomId(entry.id)
         fastForwardToggle.set(false)
         fastForwardHold.set(false)
         rewindHold.set(false)
-        keysMask.set(0)
+        touchKeysMask.set(0)
 
         val appliedPatchName = if (patchApplied && patchName != null) patchName else null
         _status.value = EmulationStatus(
@@ -311,7 +313,8 @@ class EmulationEngine(
                 saveSyncManager.pushSaveToSyncFolder(rom.baseName)
             }
         }
-        keysMask.set(0)
+        touchKeysMask.set(0)
+        gamepadKeysMask.set(0)
         fastForwardToggle.set(false)
         fastForwardHold.set(false)
         rewindHold.set(false)
@@ -325,7 +328,11 @@ class EmulationEngine(
     }
 
     fun setKeys(mask: Int) {
-        keysMask.set(mask)
+        touchKeysMask.set(mask)
+    }
+
+    fun setGamepadKeys(mask: Int) {
+        gamepadKeysMask.set(mask)
     }
 
     fun toggleFastForward(): Boolean {
@@ -687,7 +694,7 @@ class EmulationEngine(
             var avail = 0
             synchronized(coreLock) {
                 if (!native.isLoaded()) return
-                native.setKeys(keysMask.get())
+                native.setKeys(touchKeysMask.get() or gamepadKeysMask.get())
                 native.runFrame()
                 if (s.rewindEnabled) {
                     native.rewindAppend()

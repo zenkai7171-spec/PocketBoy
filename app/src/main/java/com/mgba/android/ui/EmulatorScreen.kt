@@ -19,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -79,6 +81,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -95,6 +98,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -102,6 +106,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -113,8 +118,12 @@ import com.mgba.android.R
 import com.mgba.android.data.AppSettings
 import com.mgba.android.data.CheatEntry
 import com.mgba.android.data.CheatType
+import com.mgba.android.data.ControlPlacement
 import com.mgba.android.data.SaveStateSlot
 import com.mgba.android.data.SettingsState
+import com.mgba.android.data.TouchConsoleProfile
+import com.mgba.android.data.TouchControlId
+import com.mgba.android.data.TouchLayoutStore
 import com.mgba.android.emu.EmulationEngine
 import com.mgba.android.emu.EmulationSurfaceView
 import com.mgba.android.emu.MgbaKeys
@@ -137,6 +146,8 @@ fun EmulatorScreen(
     engine: EmulationEngine,
     settings: SettingsState,
     appSettings: AppSettings,
+    touchLayoutStore: TouchLayoutStore,
+    gamepadConnected: Boolean,
     menuOpen: Boolean,
     onMenuOpenChange: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
@@ -155,6 +166,36 @@ fun EmulatorScreen(
     var rPressed by remember { mutableStateOf(false) }
     var selectPressed by remember { mutableStateOf(false) }
     var startPressed by remember { mutableStateOf(false) }
+
+    var editLayoutMode by remember { mutableStateOf(false) }
+    var selectedControlId by remember { mutableStateOf<TouchControlId?>(TouchControlId.DPAD) }
+    var layoutRevision by remember { mutableIntStateOf(0) }
+
+    var lastTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var controlsIdleHidden by remember { mutableStateOf(false) }
+
+    LaunchedEffect(settings.touchAutoHideSeconds, lastTouchMs, editLayoutMode, menuOpen) {
+        val timeoutSec = settings.touchAutoHideSeconds
+        if (timeoutSec <= 0 || editLayoutMode || menuOpen) {
+            controlsIdleHidden = false
+            return@LaunchedEffect
+        }
+        controlsIdleHidden = false
+        delay(timeoutSec * 1000L)
+        controlsIdleHidden = true
+    }
+
+    val hideForGamepad = settings.autoHideTouchOnGamepad && gamepadConnected && !editLayoutMode
+    val touchControlsTargetAlpha = when {
+        hideForGamepad -> 0f
+        controlsIdleHidden -> 0f
+        else -> 1f
+    }
+    val touchControlsAlpha by animateFloatAsState(
+        targetValue = touchControlsTargetAlpha,
+        animationSpec = tween(durationMillis = if (touchControlsTargetAlpha > 0.5f) 140 else 360),
+        label = "touchControlsAlpha",
+    )
 
     LaunchedEffect(dpadMask, actionMask, lPressed, rPressed, selectPressed, startPressed) {
         var mask = dpadMask or actionMask
@@ -228,11 +269,32 @@ fun EmulatorScreen(
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
 
+    LaunchedEffect(hideForGamepad) {
+        if (hideForGamepad) {
+            dpadMask = 0
+            actionMask = 0
+            lPressed = false
+            rPressed = false
+            selectPressed = false
+            startPressed = false
+            engine.setKeys(0)
+        }
+    }
+
     BackHandler {
-        if (menuOpen) resumeFromMenu() else openPauseMenu()
+        when {
+            editLayoutMode -> {
+                editLayoutMode = false
+                engine.startLoop()
+            }
+            menuOpen -> resumeFromMenu()
+            else -> openPauseMenu()
+        }
     }
 
     val isGba = status.platform == MgbaNative.PLATFORM_GBA
+    val consoleProfile = if (isGba) TouchConsoleProfile.GBA else TouchConsoleProfile.GB
+    val activeScaleMode = if (isLandscape) settings.landscapeScaleMode else settings.portraitScaleMode
     val frameAspect = remember(status.width, status.height) {
         if (status.width > 0 && status.height > 0) status.width.toFloat() / status.height.toFloat() else 3f / 2f
     }
@@ -248,6 +310,14 @@ fun EmulatorScreen(
     }
 
     val btnScale = settings.buttonScale.coerceIn(0.75f, 1.35f)
+    val density = LocalDensity.current
+
+    val getPlacement: (TouchControlId) -> ControlPlacement = { cid ->
+        // Re-read when layoutRevision / profile / orientation change.
+        layoutRevision.let {
+            touchLayoutStore.getPlacement(consoleProfile, isLandscape, cid)
+        }
+    }
 
     val glViewport: @Composable (Modifier) -> Unit = { mod ->
         AndroidView(
@@ -255,38 +325,52 @@ fun EmulatorScreen(
             factory = { ctx ->
                 EmulationSurfaceView(ctx, engine).also { view ->
                     view.updateDisplayOptions(
-                        settings.nearestFilter,
-                        settings.lcdGrid,
-                        settings.gbaColorCorrection,
-                        settings.vsyncEnabled,
+                        shaderFilter = settings.shaderFilter,
+                        scaleMode = activeScaleMode,
+                        lcdGrid = settings.lcdGrid,
+                        gbaColorCorrection = settings.gbaColorCorrection,
+                        vsyncEnabled = settings.vsyncEnabled,
                     )
                     surfaceHolder.value = view
                 }
             },
             update = { view ->
                 view.updateDisplayOptions(
-                    settings.nearestFilter,
-                    settings.lcdGrid,
-                    settings.gbaColorCorrection,
-                    settings.vsyncEnabled,
+                    shaderFilter = settings.shaderFilter,
+                    scaleMode = activeScaleMode,
+                    lcdGrid = settings.lcdGrid,
+                    gbaColorCorrection = settings.gbaColorCorrection,
+                    vsyncEnabled = settings.vsyncEnabled,
                 )
             },
         )
     }
 
+    val wakeTouchControlsModifier = Modifier.pointerInput(settings.touchAutoHideSeconds) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.changes.any { it.pressed }) {
+                    lastTouchMs = System.currentTimeMillis()
+                }
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .then(wakeTouchControlsModifier),
     ) {
         if (isLandscape) {
             // Full-screen two-layer landscape layout:
-            // Layer 1: Centered full-height 3:2 / 10:9 game viewport.
+            // Layer 1: Full-surface GL viewport (Fit / Integer / Stretch handled accurately in GL).
             // Layer 2: Full-screen translucent control overlay inside safeDrawingPadding().
             var topBarActive by remember { mutableStateOf(true) }
             var topBarTouchTick by remember { mutableIntStateOf(0) }
-            LaunchedEffect(topBarTouchTick, menuOpen) {
-                if (!menuOpen) {
+            LaunchedEffect(topBarTouchTick, menuOpen, editLayoutMode) {
+                if (!menuOpen && !editLayoutMode) {
                     topBarActive = true
                     delay(2800)
                     topBarActive = false
@@ -295,205 +379,319 @@ fun EmulatorScreen(
                 }
             }
             val topBarAlpha by animateFloatAsState(
-                targetValue = if (topBarActive || status.isFastForward || status.isRewinding || menuOpen) 1f else 0.38f,
+                targetValue = if (topBarActive || status.isFastForward || status.isRewinding || menuOpen || editLayoutMode) 1f else 0.38f,
                 animationSpec = tween(durationMillis = 280),
                 label = "topBarAlpha",
             )
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black),
             ) {
-                // Bottom layer: centered full-height game viewport with exact native aspect ratio.
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val vpW = minOf(maxWidth, maxHeight * frameAspect)
-                    val vpH = vpW / frameAspect
-                    glViewport(
-                        Modifier
-                            .width(vpW)
-                            .height(vpH),
-                    )
-                }
+                val screenWPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+                val screenHPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+
+                glViewport(Modifier.fillMaxSize())
 
                 // Overlay layer: full-sized thumb-friendly controls (never clamped to pillarbox width).
-                val dpadSize = 168.dp * btnScale
-                val actionBtnSize = 72.dp * btnScale
-                val shoulderW = 112.dp * btnScale
-                val shoulderH = 48.dp * btnScale
-                val metaPillW = 88.dp
-                val metaPillH = 36.dp
+                val dpadBaseSize = 168.dp * btnScale
+                val actionBtnBaseSize = 72.dp * btnScale
+                val shoulderBaseW = 112.dp * btnScale
+                val shoulderBaseH = 48.dp * btnScale
+                val metaPillBaseW = 88.dp
+                val metaPillBaseH = 36.dp
 
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .zIndex(2f)
-                        .safeDrawingPadding(),
+                        .safeDrawingPadding()
+                        .graphicsLayer { alpha = if (editLayoutMode) 1f else touchControlsAlpha },
                 ) {
-                    // Left thumb D-pad (168.dp * buttonScale + 14.dp invisible touch slop).
-                    TouchDPad(
-                        size = dpadSize,
-                        opacity = settings.controlOpacity,
-                        hapticsEnabled = settings.hapticsEnabled,
-                        onMaskChanged = { dpadMask = it },
-                        touchSlop = 14.dp,
+                    val dpadP = getPlacement(TouchControlId.DPAD)
+                    EditableControlBox(
+                        controlId = TouchControlId.DPAD,
+                        placement = dpadP,
+                        screenWPx = screenWPx,
+                        screenHPx = screenHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.DPAD,
+                        onSelect = { selectedControlId = TouchControlId.DPAD },
+                        onDragDelta = { dx, dy ->
+                            val next = dpadP.copy(
+                                offsetXFraction = (dpadP.offsetXFraction + dx / screenWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (dpadP.offsetYFraction + dy / screenHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, true, TouchControlId.DPAD, next)
+                            layoutRevision++
+                        },
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .padding(bottom = 54.dp)
                             .systemGestureExclusion(),
-                    )
+                    ) {
+                        if (settings.useVirtualJoystick) {
+                            TouchJoystick(
+                                size = dpadBaseSize * dpadP.scale,
+                                opacity = settings.controlOpacity,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                onMaskChanged = { if (!editLayoutMode) dpadMask = it },
+                                touchSlop = 14.dp,
+                            )
+                        } else {
+                            TouchDPad(
+                                size = dpadBaseSize * dpadP.scale,
+                                opacity = settings.controlOpacity,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                onMaskChanged = { if (!editLayoutMode) dpadMask = it },
+                                touchSlop = 14.dp,
+                            )
+                        }
+                    }
 
-                    // Right thumb A/B cluster (72.dp * buttonScale each, diagonally staggered).
-                    TouchActionCluster(
-                        buttonSize = actionBtnSize,
-                        opacity = settings.controlOpacity,
-                        hapticsEnabled = settings.hapticsEnabled,
-                        onMaskChanged = { actionMask = it },
-                        touchSlop = 14.dp,
+                    val abP = getPlacement(TouchControlId.AB)
+                    EditableControlBox(
+                        controlId = TouchControlId.AB,
+                        placement = abP,
+                        screenWPx = screenWPx,
+                        screenHPx = screenHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.AB,
+                        onSelect = { selectedControlId = TouchControlId.AB },
+                        onDragDelta = { dx, dy ->
+                            val next = abP.copy(
+                                offsetXFraction = (abP.offsetXFraction + dx / screenWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (abP.offsetYFraction + dy / screenHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, true, TouchControlId.AB, next)
+                            layoutRevision++
+                        },
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(bottom = 56.dp)
                             .systemGestureExclusion(),
-                    )
-
-                    // Top shoulder buttons (112.dp x 48.dp * buttonScale).
-                    if (isGba) {
-                        TouchPillButton(
-                            label = "L",
-                            keyBit = MgbaKeys.L,
-                            width = shoulderW,
-                            height = shoulderH,
+                    ) {
+                        TouchActionCluster(
+                            buttonSize = actionBtnBaseSize * abP.scale,
                             opacity = settings.controlOpacity,
                             hapticsEnabled = settings.hapticsEnabled,
-                            onPressedChanged = { lPressed = it },
+                            onMaskChanged = { if (!editLayoutMode) actionMask = it },
                             touchSlop = 14.dp,
-                            modifier = Modifier.align(Alignment.TopStart),
-                        )
-                        TouchPillButton(
-                            label = "R",
-                            keyBit = MgbaKeys.R,
-                            width = shoulderW,
-                            height = shoulderH,
-                            opacity = settings.controlOpacity,
-                            hapticsEnabled = settings.hapticsEnabled,
-                            onPressedChanged = { rPressed = it },
-                            touchSlop = 14.dp,
-                            modifier = Modifier.align(Alignment.TopEnd),
                         )
                     }
 
-                    // Bottom corner SELECT / START pills (88.dp x 36.dp).
-                    TouchPillButton(
-                        label = "SELECT",
-                        keyBit = MgbaKeys.SELECT,
-                        width = metaPillW,
-                        height = metaPillH,
-                        opacity = settings.controlOpacity,
-                        hapticsEnabled = settings.hapticsEnabled,
-                        onPressedChanged = { selectPressed = it },
-                        touchSlop = 14.dp,
+                    if (isGba) {
+                        val lP = getPlacement(TouchControlId.L)
+                        EditableControlBox(
+                            controlId = TouchControlId.L,
+                            placement = lP,
+                            screenWPx = screenWPx,
+                            screenHPx = screenHPx,
+                            editMode = editLayoutMode,
+                            selected = editLayoutMode && selectedControlId == TouchControlId.L,
+                            onSelect = { selectedControlId = TouchControlId.L },
+                            onDragDelta = { dx, dy ->
+                                val next = lP.copy(
+                                    offsetXFraction = (lP.offsetXFraction + dx / screenWPx).coerceIn(-0.48f, 0.48f),
+                                    offsetYFraction = (lP.offsetYFraction + dy / screenHPx).coerceIn(-0.48f, 0.48f),
+                                )
+                                touchLayoutStore.savePlacement(consoleProfile, true, TouchControlId.L, next)
+                                layoutRevision++
+                            },
+                            modifier = Modifier.align(Alignment.TopStart),
+                        ) {
+                            TouchPillButton(
+                                label = "L",
+                                keyBit = MgbaKeys.L,
+                                width = shoulderBaseW * lP.scale,
+                                height = shoulderBaseH * lP.scale,
+                                opacity = settings.controlOpacity,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                onPressedChanged = { if (!editLayoutMode) lPressed = it },
+                                touchSlop = 14.dp,
+                            )
+                        }
+
+                        val rP = getPlacement(TouchControlId.R)
+                        EditableControlBox(
+                            controlId = TouchControlId.R,
+                            placement = rP,
+                            screenWPx = screenWPx,
+                            screenHPx = screenHPx,
+                            editMode = editLayoutMode,
+                            selected = editLayoutMode && selectedControlId == TouchControlId.R,
+                            onSelect = { selectedControlId = TouchControlId.R },
+                            onDragDelta = { dx, dy ->
+                                val next = rP.copy(
+                                    offsetXFraction = (rP.offsetXFraction + dx / screenWPx).coerceIn(-0.48f, 0.48f),
+                                    offsetYFraction = (rP.offsetYFraction + dy / screenHPx).coerceIn(-0.48f, 0.48f),
+                                )
+                                touchLayoutStore.savePlacement(consoleProfile, true, TouchControlId.R, next)
+                                layoutRevision++
+                            },
+                            modifier = Modifier.align(Alignment.TopEnd),
+                        ) {
+                            TouchPillButton(
+                                label = "R",
+                                keyBit = MgbaKeys.R,
+                                width = shoulderBaseW * rP.scale,
+                                height = shoulderBaseH * rP.scale,
+                                opacity = settings.controlOpacity,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                onPressedChanged = { if (!editLayoutMode) rPressed = it },
+                                touchSlop = 14.dp,
+                            )
+                        }
+                    }
+
+                    val selP = getPlacement(TouchControlId.SELECT)
+                    EditableControlBox(
+                        controlId = TouchControlId.SELECT,
+                        placement = selP,
+                        screenWPx = screenWPx,
+                        screenHPx = screenHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.SELECT,
+                        onSelect = { selectedControlId = TouchControlId.SELECT },
+                        onDragDelta = { dx, dy ->
+                            val next = selP.copy(
+                                offsetXFraction = (selP.offsetXFraction + dx / screenWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (selP.offsetYFraction + dy / screenHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, true, TouchControlId.SELECT, next)
+                            layoutRevision++
+                        },
                         modifier = Modifier.align(Alignment.BottomStart),
-                    )
-                    TouchPillButton(
-                        label = "START",
-                        keyBit = MgbaKeys.START,
-                        width = metaPillW,
-                        height = metaPillH,
-                        opacity = settings.controlOpacity,
-                        hapticsEnabled = settings.hapticsEnabled,
-                        onPressedChanged = { startPressed = it },
-                        touchSlop = 14.dp,
+                    ) {
+                        TouchPillButton(
+                            label = "SELECT",
+                            keyBit = MgbaKeys.SELECT,
+                            width = metaPillBaseW * selP.scale,
+                            height = metaPillBaseH * selP.scale,
+                            opacity = settings.controlOpacity,
+                            hapticsEnabled = settings.hapticsEnabled,
+                            onPressedChanged = { if (!editLayoutMode) selectPressed = it },
+                            touchSlop = 14.dp,
+                        )
+                    }
+
+                    val stP = getPlacement(TouchControlId.START)
+                    EditableControlBox(
+                        controlId = TouchControlId.START,
+                        placement = stP,
+                        screenWPx = screenWPx,
+                        screenHPx = screenHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.START,
+                        onSelect = { selectedControlId = TouchControlId.START },
+                        onDragDelta = { dx, dy ->
+                            val next = stP.copy(
+                                offsetXFraction = (stP.offsetXFraction + dx / screenWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (stP.offsetYFraction + dy / screenHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, true, TouchControlId.START, next)
+                            layoutRevision++
+                        },
                         modifier = Modifier.align(Alignment.BottomEnd),
-                    )
+                    ) {
+                        TouchPillButton(
+                            label = "START",
+                            keyBit = MgbaKeys.START,
+                            width = metaPillBaseW * stP.scale,
+                            height = metaPillBaseH * stP.scale,
+                            opacity = settings.controlOpacity,
+                            hapticsEnabled = settings.hapticsEnabled,
+                            onPressedChanged = { if (!editLayoutMode) startPressed = it },
+                            touchSlop = 14.dp,
+                        )
+                    }
 
                     // Compact auto-dimming quick-bar strip along the very top edge.
-                    Surface(
-                        color = Color(0x880B0D14),
-                        shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .zIndex(5f)
-                            .wrapContentWidth(unbounded = true)
-                            .graphicsLayer { alpha = topBarAlpha }
-                            .pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        if (event.changes.any { it.pressed }) {
-                                            topBarTouchTick++
+                    if (!editLayoutMode) {
+                        Surface(
+                            color = Color(0x880B0D14),
+                            shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .zIndex(5f)
+                                .wrapContentWidth(unbounded = true)
+                                .graphicsLayer { alpha = topBarAlpha }
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            if (event.changes.any { it.pressed }) {
+                                                topBarTouchTick++
+                                            }
                                         }
                                     }
-                                }
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .wrapContentWidth()
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            TopStripPill(R.drawable.ic_pause, "Menu", onClick = {
-                                topBarTouchTick++
-                                openPauseMenu()
-                            })
-                            TopStripPill(
-                                R.drawable.ic_fast_forward,
-                                if (status.isFastForward) "FF ON" else "FF",
-                                active = status.isFastForward,
-                                onClick = {
-                                    topBarTouchTick++
-                                    engine.toggleFastForward()
                                 },
-                            )
-                            if (settings.rewindEnabled) {
-                                TopStripHoldPill(
-                                    R.drawable.ic_fast_rewind,
-                                    "Rew",
-                                    active = status.isRewinding,
-                                    onHoldChanged = { held ->
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .wrapContentWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TopStripPill(R.drawable.ic_pause, "Menu", onClick = {
+                                    topBarTouchTick++
+                                    openPauseMenu()
+                                })
+                                TopStripPill(
+                                    R.drawable.ic_fast_forward,
+                                    if (status.isFastForward) "FF ON" else "FF",
+                                    active = status.isFastForward,
+                                    onClick = {
                                         topBarTouchTick++
-                                        engine.setRewindHold(held)
+                                        engine.toggleFastForward()
                                     },
                                 )
-                            }
-                            TopStripPill(R.drawable.ic_bookmark_add, "Save", onClick = {
-                                topBarTouchTick++
-                                val ok = engine.saveState(0)
-                                showQuickToast(if (ok) "Saved to Slot 1" else "Save state failed")
-                            })
-                            TopStripPill(R.drawable.ic_restore, "Load", onClick = {
-                                topBarTouchTick++
-                                val ok = engine.loadState(0)
-                                showQuickToast(if (ok) "Loaded Slot 1" else "Slot 1 is empty")
-                            })
-                            TopStripIconPill(
-                                iconRes = R.drawable.ic_camera,
-                                contentDescription = "Screenshot",
-                                onClick = {
+                                if (settings.rewindEnabled) {
+                                    TopStripHoldPill(
+                                        R.drawable.ic_fast_rewind,
+                                        "Rew",
+                                        active = status.isRewinding,
+                                        onHoldChanged = { held ->
+                                            topBarTouchTick++
+                                            engine.setRewindHold(held)
+                                        },
+                                    )
+                                }
+                                TopStripPill(R.drawable.ic_bookmark_add, "Save", onClick = {
                                     topBarTouchTick++
-                                    engine.takeScreenshot()
-                                },
-                            )
-                            if (status.fpsEstimate > 0.0) {
-                                Text(
-                                    text = "%.1f".format(status.fpsEstimate),
-                                    color = Color(0xFFE2E8F0),
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .wrapContentWidth()
-                                        .widthIn(min = 32.dp)
-                                        .padding(horizontal = 4.dp),
+                                    val ok = engine.saveState(0)
+                                    showQuickToast(if (ok) "Saved to Slot 1" else "Save state failed")
+                                })
+                                TopStripPill(R.drawable.ic_restore, "Load", onClick = {
+                                    topBarTouchTick++
+                                    val ok = engine.loadState(0)
+                                    showQuickToast(if (ok) "Loaded Slot 1" else "Slot 1 is empty")
+                                })
+                                TopStripIconPill(
+                                    iconRes = R.drawable.ic_camera,
+                                    contentDescription = "Screenshot",
+                                    onClick = {
+                                        topBarTouchTick++
+                                        engine.takeScreenshot()
+                                    },
                                 )
+                                if (status.fpsEstimate > 0.0) {
+                                    Text(
+                                        text = "%.1f".format(status.fpsEstimate),
+                                        color = Color(0xFFE2E8F0),
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .wrapContentWidth()
+                                            .widthIn(min = 32.dp)
+                                            .padding(horizontal = 4.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -515,7 +713,13 @@ fun EmulatorScreen(
                         .clip(RoundedCornerShape(2.dp))
                         .background(Color.Black)
                         .border(1.dp, OutlineSubtle, RoundedCornerShape(2.dp))
-                        .aspectRatio(frameAspect),
+                        .then(
+                            if (activeScaleMode.equals("STRETCH", ignoreCase = true)) {
+                                Modifier.fillMaxHeight(0.45f)
+                            } else {
+                                Modifier.aspectRatio(frameAspect)
+                            }
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     glViewport(Modifier.fillMaxSize())
@@ -570,93 +774,278 @@ fun EmulatorScreen(
                     }
                 }
 
-                Column(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(horizontal = 6.dp, vertical = 0.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                        .padding(horizontal = 6.dp, vertical = 0.dp)
+                        .graphicsLayer { alpha = if (editLayoutMode) 1f else touchControlsAlpha },
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        if (isGba) {
+                    val areaWPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+                    val areaHPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+
+                    if (isGba) {
+                        val lP = getPlacement(TouchControlId.L)
+                        EditableControlBox(
+                            controlId = TouchControlId.L,
+                            placement = lP,
+                            screenWPx = areaWPx,
+                            screenHPx = areaHPx,
+                            editMode = editLayoutMode,
+                            selected = editLayoutMode && selectedControlId == TouchControlId.L,
+                            onSelect = { selectedControlId = TouchControlId.L },
+                            onDragDelta = { dx, dy ->
+                                val next = lP.copy(
+                                    offsetXFraction = (lP.offsetXFraction + dx / areaWPx).coerceIn(-0.48f, 0.48f),
+                                    offsetYFraction = (lP.offsetYFraction + dy / areaHPx).coerceIn(-0.48f, 0.48f),
+                                )
+                                touchLayoutStore.savePlacement(consoleProfile, false, TouchControlId.L, next)
+                                layoutRevision++
+                            },
+                            modifier = Modifier.align(Alignment.TopStart),
+                        ) {
                             TouchPillButton(
                                 label = "L",
                                 keyBit = MgbaKeys.L,
-                                width = 96.dp * btnScale,
-                                height = 40.dp * btnScale,
+                                width = 96.dp * btnScale * lP.scale,
+                                height = 40.dp * btnScale * lP.scale,
                                 opacity = settings.controlOpacity,
                                 hapticsEnabled = settings.hapticsEnabled,
-                                onPressedChanged = { lPressed = it },
+                                onPressedChanged = { if (!editLayoutMode) lPressed = it },
                             )
+                        }
+
+                        val rP = getPlacement(TouchControlId.R)
+                        EditableControlBox(
+                            controlId = TouchControlId.R,
+                            placement = rP,
+                            screenWPx = areaWPx,
+                            screenHPx = areaHPx,
+                            editMode = editLayoutMode,
+                            selected = editLayoutMode && selectedControlId == TouchControlId.R,
+                            onSelect = { selectedControlId = TouchControlId.R },
+                            onDragDelta = { dx, dy ->
+                                val next = rP.copy(
+                                    offsetXFraction = (rP.offsetXFraction + dx / areaWPx).coerceIn(-0.48f, 0.48f),
+                                    offsetYFraction = (rP.offsetYFraction + dy / areaHPx).coerceIn(-0.48f, 0.48f),
+                                )
+                                touchLayoutStore.savePlacement(consoleProfile, false, TouchControlId.R, next)
+                                layoutRevision++
+                            },
+                            modifier = Modifier.align(Alignment.TopEnd),
+                        ) {
                             TouchPillButton(
                                 label = "R",
                                 keyBit = MgbaKeys.R,
-                                width = 96.dp * btnScale,
-                                height = 40.dp * btnScale,
+                                width = 96.dp * btnScale * rP.scale,
+                                height = 40.dp * btnScale * rP.scale,
                                 opacity = settings.controlOpacity,
                                 hapticsEnabled = settings.hapticsEnabled,
-                                onPressedChanged = { rPressed = it },
+                                onPressedChanged = { if (!editLayoutMode) rPressed = it },
                             )
-                        } else {
-                            Spacer(Modifier.height(24.dp))
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    val dpadP = getPlacement(TouchControlId.DPAD)
+                    EditableControlBox(
+                        controlId = TouchControlId.DPAD,
+                        placement = dpadP,
+                        screenWPx = areaWPx,
+                        screenHPx = areaHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.DPAD,
+                        onSelect = { selectedControlId = TouchControlId.DPAD },
+                        onDragDelta = { dx, dy ->
+                            val next = dpadP.copy(
+                                offsetXFraction = (dpadP.offsetXFraction + dx / areaWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (dpadP.offsetYFraction + dy / areaHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, false, TouchControlId.DPAD, next)
+                            layoutRevision++
+                        },
+                        modifier = Modifier.align(Alignment.CenterStart),
                     ) {
-                        TouchDPad(
-                            size = 152.dp * btnScale,
-                            opacity = settings.controlOpacity,
-                            hapticsEnabled = settings.hapticsEnabled,
-                            onMaskChanged = { dpadMask = it },
-                            touchSlop = 10.dp,
-                        )
+                        if (settings.useVirtualJoystick) {
+                            TouchJoystick(
+                                size = 152.dp * btnScale * dpadP.scale,
+                                opacity = settings.controlOpacity,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                onMaskChanged = { if (!editLayoutMode) dpadMask = it },
+                                touchSlop = 10.dp,
+                            )
+                        } else {
+                            TouchDPad(
+                                size = 152.dp * btnScale * dpadP.scale,
+                                opacity = settings.controlOpacity,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                onMaskChanged = { if (!editLayoutMode) dpadMask = it },
+                                touchSlop = 10.dp,
+                            )
+                        }
+                    }
+
+                    val abP = getPlacement(TouchControlId.AB)
+                    EditableControlBox(
+                        controlId = TouchControlId.AB,
+                        placement = abP,
+                        screenWPx = areaWPx,
+                        screenHPx = areaHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.AB,
+                        onSelect = { selectedControlId = TouchControlId.AB },
+                        onDragDelta = { dx, dy ->
+                            val next = abP.copy(
+                                offsetXFraction = (abP.offsetXFraction + dx / areaWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (abP.offsetYFraction + dy / areaHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, false, TouchControlId.AB, next)
+                            layoutRevision++
+                        },
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    ) {
                         TouchActionCluster(
-                            buttonSize = 62.dp * btnScale,
+                            buttonSize = 62.dp * btnScale * abP.scale,
                             opacity = settings.controlOpacity,
                             hapticsEnabled = settings.hapticsEnabled,
-                            onMaskChanged = { actionMask = it },
+                            onMaskChanged = { if (!editLayoutMode) actionMask = it },
                             touchSlop = 10.dp,
                         )
                     }
 
-                    Row(
+                    val selP = getPlacement(TouchControlId.SELECT)
+                    EditableControlBox(
+                        controlId = TouchControlId.SELECT,
+                        placement = selP,
+                        screenWPx = areaWPx,
+                        screenHPx = areaHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.SELECT,
+                        onSelect = { selectedControlId = TouchControlId.SELECT },
+                        onDragDelta = { dx, dy ->
+                            val next = selP.copy(
+                                offsetXFraction = (selP.offsetXFraction + dx / areaWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (selP.offsetYFraction + dy / areaHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, false, TouchControlId.SELECT, next)
+                            layoutRevision++
+                        },
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(0.dp, Alignment.CenterHorizontally),
+                            .align(Alignment.BottomCenter)
+                            .padding(end = 98.dp, bottom = 4.dp),
                     ) {
                         TouchPillButton(
                             label = "SELECT",
                             keyBit = MgbaKeys.SELECT,
-                            width = 76.dp * btnScale,
-                            height = 30.dp * btnScale,
+                            width = 76.dp * btnScale * selP.scale,
+                            height = 30.dp * btnScale * selP.scale,
                             opacity = settings.controlOpacity,
                             hapticsEnabled = settings.hapticsEnabled,
-                            onPressedChanged = { selectPressed = it },
+                            onPressedChanged = { if (!editLayoutMode) selectPressed = it },
                         )
+                    }
+
+                    val stP = getPlacement(TouchControlId.START)
+                    EditableControlBox(
+                        controlId = TouchControlId.START,
+                        placement = stP,
+                        screenWPx = areaWPx,
+                        screenHPx = areaHPx,
+                        editMode = editLayoutMode,
+                        selected = editLayoutMode && selectedControlId == TouchControlId.START,
+                        onSelect = { selectedControlId = TouchControlId.START },
+                        onDragDelta = { dx, dy ->
+                            val next = stP.copy(
+                                offsetXFraction = (stP.offsetXFraction + dx / areaWPx).coerceIn(-0.48f, 0.48f),
+                                offsetYFraction = (stP.offsetYFraction + dy / areaHPx).coerceIn(-0.48f, 0.48f),
+                            )
+                            touchLayoutStore.savePlacement(consoleProfile, false, TouchControlId.START, next)
+                            layoutRevision++
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(start = 98.dp, bottom = 4.dp),
+                    ) {
                         TouchPillButton(
                             label = "START",
                             keyBit = MgbaKeys.START,
-                            width = 76.dp * btnScale,
-                            height = 30.dp * btnScale,
+                            width = 76.dp * btnScale * stP.scale,
+                            height = 30.dp * btnScale * stP.scale,
                             opacity = settings.controlOpacity,
                             hapticsEnabled = settings.hapticsEnabled,
-                            onPressedChanged = { startPressed = it },
+                            onPressedChanged = { if (!editLayoutMode) startPressed = it },
                         )
                     }
                 }
             }
         }
 
+        // Floating toolbar when editing touch control layout.
+        if (editLayoutMode) {
+            val activeCid = selectedControlId ?: TouchControlId.DPAD
+            val activePlacement = getPlacement(activeCid)
+            Surface(
+                color = Color(0xEE151926),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, AccentViolet.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(20f)
+                    .padding(top = 18.dp, start = 16.dp, end = 16.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Editing ${consoleProfile.label} • ${if (isLandscape) "Landscape" else "Portrait"} (${activeCid.label})",
+                        color = Color(0xFFF1F5F9),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Size", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        Slider(
+                            value = activePlacement.scale,
+                            onValueChange = { s ->
+                                touchLayoutStore.savePlacement(
+                                    consoleProfile,
+                                    isLandscape,
+                                    activeCid,
+                                    activePlacement.copy(scale = s.coerceIn(0.65f, 1.55f)),
+                                )
+                                layoutRevision++
+                            },
+                            valueRange = 0.65f..1.55f,
+                            modifier = Modifier.width(120.dp),
+                        )
+                        TextButton(
+                            onClick = {
+                                touchLayoutStore.resetProfile(consoleProfile, isLandscape)
+                                layoutRevision++
+                            },
+                        ) {
+                            Text("Reset", color = AccentAmber, fontSize = 12.sp)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                editLayoutMode = false
+                                engine.startLoop()
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("Done", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
         AnimatedVisibility(
-            visible = !status.statusBanner.isNullOrBlank(),
+            visible = !status.statusBanner.isNullOrBlank() && !editLayoutMode,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -671,7 +1060,7 @@ fun EmulatorScreen(
             ) {
                 Text(
                     text = status.statusBanner.orEmpty(),
-                    color = TextPrimary,
+                    color = Color(0xFFF1F5F9),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -975,6 +1364,16 @@ fun EmulatorScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    SheetActionButton(
+                        iconRes = R.drawable.ic_edit,
+                        label = "Layout",
+                        compact = isLandscape,
+                        onClick = {
+                            onMenuOpenChange(false)
+                            editLayoutMode = true
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                     SheetActionButton(
                         iconRes = R.drawable.ic_restart_alt,
                         label = "Reset",
@@ -1372,6 +1771,65 @@ private fun CheatsDialog(
             }
         },
     )
+}
+
+@Composable
+private fun EditableControlBox(
+    controlId: TouchControlId,
+    placement: ControlPlacement,
+    screenWPx: Float,
+    screenHPx: Float,
+    editMode: Boolean,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onDragDelta: (Float, Float) -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val latestOnDrag by androidx.compose.runtime.rememberUpdatedState(onDragDelta)
+    val latestOnSelect by androidx.compose.runtime.rememberUpdatedState(onSelect)
+
+    Box(
+        modifier = modifier
+            .offset {
+                IntOffset(
+                    x = (placement.offsetXFraction * screenWPx).roundToInt(),
+                    y = (placement.offsetYFraction * screenHPx).roundToInt(),
+                )
+            }
+            .then(
+                if (editMode) {
+                    Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (selected) AccentViolet.copy(alpha = 0.22f)
+                            else Color(0x440B0D14)
+                        )
+                        .border(
+                            width = if (selected) 2.dp else 1.dp,
+                            color = if (selected) AccentViolet else Color.White.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .pointerInput(controlId) {
+                            detectTapGestures { latestOnSelect() }
+                        }
+                        .pointerInput(controlId) {
+                            detectDragGestures(
+                                onDragStart = { latestOnSelect() },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    latestOnDrag(dragAmount.x, dragAmount.y)
+                                },
+                            )
+                        }
+                } else {
+                    Modifier
+                }
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
 }
 
 @Composable

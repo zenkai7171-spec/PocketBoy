@@ -32,6 +32,7 @@ data class RomEntry(
     val isLocalLegacy: Boolean = false,
     val parentTreeUri: String = "",
     val parentDocId: String = "",
+    val customTitle: String = "",
 )
 
 class RomLibrary(
@@ -39,11 +40,15 @@ class RomLibrary(
     private val settings: AppSettings,
 ) {
     private val legacyRomsDir = File(context.filesDir, "roms")
+    private val coversDir = File(context.filesDir, "covers").apply { mkdirs() }
     private val indexFile = File(context.filesDir, "rom_library.json")
     private val cacheRomDir = File(context.cacheDir, "active_rom").apply { mkdirs() }
 
     private val _roms = MutableStateFlow(loadIndex())
     val roms: StateFlow<List<RomEntry>> = _roms.asStateFlow()
+
+    private val _coverRevision = MutableStateFlow(0)
+    val coverRevision: StateFlow<Int> = _coverRevision.asStateFlow()
 
     /**
      * Scans all configured SAF folders recursively in place (zero ROM bytes copied to App Data)
@@ -78,11 +83,13 @@ class RomLibrary(
                 } else {
                     detectRomPlatform(lower) ?: return@forEach
                 }
+                val baseName = file.nameWithoutExtension
+                val customTitle = prev?.customTitle ?: ""
                 discovered[id] = RomEntry(
                     id = id,
                     fileName = file.name,
-                    baseName = file.nameWithoutExtension,
-                    displayName = file.nameWithoutExtension,
+                    baseName = baseName,
+                    displayName = customTitle.ifBlank { baseName },
                     platform = platform,
                     sizeBytes = file.length(),
                     sourceUri = Uri.fromFile(file).toString(),
@@ -90,6 +97,7 @@ class RomLibrary(
                     lastPlayedMs = prev?.lastPlayedMs ?: 0L,
                     hasRtc = prev?.hasRtc ?: false,
                     isLocalLegacy = true,
+                    customTitle = customTitle,
                 )
             }
         }
@@ -208,6 +216,67 @@ class RomLibrary(
         cacheRomDir.listFiles()?.forEach { it.delete() }
     }
 
+    fun renameRom(entryId: String, newName: String) {
+        val cleaned = newName.trim()
+        val updated = _roms.value.map { entry ->
+            if (entry.id == entryId) {
+                val effective = cleaned.ifBlank { entry.baseName }
+                entry.copy(
+                    displayName = effective,
+                    customTitle = if (cleaned.isBlank() || cleaned == entry.baseName) "" else cleaned,
+                )
+            } else {
+                entry
+            }
+        }.sortedWith(
+            compareByDescending<RomEntry> { it.lastPlayedMs }
+                .thenBy { it.displayName.lowercase() }
+        )
+        persist(updated)
+    }
+
+    fun customCoverFile(baseName: String): File {
+        val safe = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(coversDir, "$safe.jpg")
+    }
+
+    fun hasCustomCover(entry: RomEntry): Boolean = customCoverFile(entry.baseName).exists()
+
+    fun importCustomCover(entry: RomEntry, uri: Uri): Boolean {
+        return runCatching {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: return@runCatching false
+
+            val maxDim = 512
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDim * 2 || bounds.outHeight / sampleSize > maxDim * 2) {
+                sampleSize *= 2
+            }
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return@runCatching false
+
+            val target = customCoverFile(entry.baseName)
+            FileOutputStream(target).use { out ->
+                decoded.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            decoded.recycle()
+            _coverRevision.value += 1
+            true
+        }.getOrDefault(false)
+    }
+
+    fun removeCustomCover(entry: RomEntry) {
+        val f = customCoverFile(entry.baseName)
+        if (f.exists()) {
+            f.delete()
+            _coverRevision.value += 1
+        }
+    }
+
     fun markPlayed(entryId: String, hasRtc: Boolean? = null, detectedPlatform: RomPlatform? = null) {
         val now = System.currentTimeMillis()
         val updated = _roms.value.map { entry ->
@@ -295,11 +364,12 @@ class RomLibrary(
                             detectRomPlatform(lower) ?: continue
                         }
                         val baseName = name.substringBeforeLast('.')
+                        val customTitle = prev?.customTitle ?: ""
                         out[id] = RomEntry(
                             id = id,
                             fileName = name,
                             baseName = baseName,
-                            displayName = baseName,
+                            displayName = customTitle.ifBlank { baseName },
                             platform = platform,
                             sizeBytes = size,
                             sourceUri = id,
@@ -309,6 +379,7 @@ class RomLibrary(
                             isLocalLegacy = false,
                             parentTreeUri = treeUri.toString(),
                             parentDocId = parentDocId,
+                            customTitle = customTitle,
                         )
                     }
                 }
@@ -366,12 +437,14 @@ class RomLibrary(
                         val f = File(legacyRomsDir, fileName)
                         if (!f.exists()) continue
                         val plat = runCatching { RomPlatform.valueOf(o.getString("platform")) }.getOrNull() ?: continue
+                        val base = o.optString("baseName", f.nameWithoutExtension)
+                        val customTitle = o.optString("customTitle", "")
                         add(
                             RomEntry(
                                 id = id,
                                 fileName = fileName,
-                                baseName = o.optString("baseName", f.nameWithoutExtension),
-                                displayName = o.optString("displayName", f.nameWithoutExtension),
+                                baseName = base,
+                                displayName = customTitle.ifBlank { o.optString("displayName", base) },
                                 platform = plat,
                                 sizeBytes = f.length(),
                                 sourceUri = Uri.fromFile(f).toString(),
@@ -379,16 +452,19 @@ class RomLibrary(
                                 lastPlayedMs = o.optLong("lastPlayedMs", 0L),
                                 hasRtc = o.optBoolean("hasRtc", false),
                                 isLocalLegacy = true,
+                                customTitle = customTitle,
                             )
                         )
                     } else if (sourceUri.isNotBlank()) {
                         val plat = runCatching { RomPlatform.valueOf(o.getString("platform")) }.getOrNull() ?: continue
+                        val base = o.optString("baseName", fileName.substringBeforeLast('.'))
+                        val customTitle = o.optString("customTitle", "")
                         add(
                             RomEntry(
                                 id = id,
                                 fileName = fileName,
-                                baseName = o.optString("baseName", fileName.substringBeforeLast('.')),
-                                displayName = o.optString("displayName", fileName.substringBeforeLast('.')),
+                                baseName = base,
+                                displayName = customTitle.ifBlank { o.optString("displayName", base) },
                                 platform = plat,
                                 sizeBytes = o.optLong("sizeBytes", 0L),
                                 sourceUri = sourceUri,
@@ -398,6 +474,7 @@ class RomLibrary(
                                 isLocalLegacy = false,
                                 parentTreeUri = o.optString("parentTreeUri", ""),
                                 parentDocId = o.optString("parentDocId", ""),
+                                customTitle = customTitle,
                             )
                         )
                     }
@@ -429,6 +506,7 @@ class RomLibrary(
                     put("isLocalLegacy", e.isLocalLegacy)
                     put("parentTreeUri", e.parentTreeUri)
                     put("parentDocId", e.parentDocId)
+                    put("customTitle", e.customTitle)
                 }
             )
         }

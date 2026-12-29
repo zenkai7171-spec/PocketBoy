@@ -281,6 +281,131 @@ private fun sectorToDpadMask(angleDeg: Double): Int {
 }
 
 /**
+ * Multi-touch virtual analog joystick with smooth spring-back puck,
+ * deadzone, haptic ticks on direction changes, and 8-way sector mapping.
+ */
+@Composable
+fun TouchJoystick(
+    size: Dp,
+    opacity: Float,
+    hapticsEnabled: Boolean,
+    onMaskChanged: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    touchSlop: Dp = 14.dp,
+) {
+    val view = LocalView.current
+    var activeMask by remember { mutableIntStateOf(0) }
+    var knobOffset by remember { androidx.compose.runtime.mutableStateOf(Offset.Zero) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (activeMask != 0) {
+                activeMask = 0
+                knobOffset = Offset.Zero
+                onMaskChanged(0)
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .size(size + touchSlop * 2)
+            .pointerInput(hapticsEnabled, size, touchSlop) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val cx = this.size.width / 2f
+                        val cy = this.size.height / 2f
+                        val maxTravel = size.toPx() * 0.30f
+                        val deadzone = maxTravel * 0.28f
+                        var newMask = 0
+                        var newOffset = Offset.Zero
+
+                        val activeChange = event.changes.firstOrNull { it.pressed }
+                        if (activeChange != null) {
+                            val dx = activeChange.position.x - cx
+                            val dy = activeChange.position.y - cy
+                            val dist = hypot(dx, dy)
+                            if (dist > 0.001f) {
+                                val clamped = dist.coerceAtMost(maxTravel)
+                                newOffset = Offset(dx / dist * clamped, dy / dist * clamped)
+                            }
+                            if (dist >= deadzone) {
+                                val angleDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble()))
+                                newMask = sectorToDpadMask(angleDeg)
+                            }
+                            event.changes.forEach { if (it.pressed) it.consume() }
+                        }
+
+                        knobOffset = newOffset
+                        if (newMask != activeMask) {
+                            if (hapticsEnabled && (newMask and activeMask.inv()) != 0) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            activeMask = newMask
+                            onMaskChanged(newMask)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(
+            modifier = Modifier
+                .size(size)
+                .alpha(opacity),
+        ) {
+            val w = this.size.width
+            val h = this.size.height
+            val cx = w / 2f
+            val cy = h / 2f
+            val outerR = w * 0.46f
+            val knobR = w * 0.22f
+            val isPressed = activeMask != 0
+
+            // Outer ring well
+            drawCircle(
+                color = Color(0x66121520),
+                radius = outerR,
+                center = Offset(cx, cy),
+            )
+            drawCircle(
+                color = if (isPressed) AccentViolet.copy(alpha = 0.55f) else Color(0xFF424B6B),
+                radius = outerR,
+                center = Offset(cx, cy),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.5f),
+            )
+
+            // Subtle cross guide ticks
+            val tickColor = Color(0x4494A3B8)
+            drawLine(tickColor, Offset(cx, cy - outerR + 8f), Offset(cx, cy - outerR + 22f), strokeWidth = 2.5f)
+            drawLine(tickColor, Offset(cx, cy + outerR - 8f), Offset(cx, cy + outerR - 22f), strokeWidth = 2.5f)
+            drawLine(tickColor, Offset(cx - outerR + 8f, cy), Offset(cx - outerR + 22f, cy), strokeWidth = 2.5f)
+            drawLine(tickColor, Offset(cx + outerR - 8f, cy), Offset(cx + outerR - 22f, cy), strokeWidth = 2.5f)
+
+            // Inner puck
+            val knobCenter = Offset(cx + knobOffset.x, cy + knobOffset.y)
+            drawCircle(
+                color = if (isPressed) AccentViolet else Color(0xFF23283B),
+                radius = knobR,
+                center = knobCenter,
+            )
+            drawCircle(
+                color = if (isPressed) Color.White.copy(alpha = 0.72f) else Color(0xFF566187),
+                radius = knobR,
+                center = knobCenter,
+                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f),
+            )
+            drawCircle(
+                color = if (isPressed) Color(0xFF0D0B1E).copy(alpha = 0.35f) else Color(0x44FFFFFF),
+                radius = knobR * 0.40f,
+                center = knobCenter,
+            )
+        }
+    }
+}
+
+/**
  * Multi-touch diagonally staggered A / B button cluster with invisible touch slop padding,
  * supporting comfortable thumb rolling and simultaneous A+B presses.
  */

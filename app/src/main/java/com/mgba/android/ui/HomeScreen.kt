@@ -5,10 +5,12 @@ import android.graphics.BitmapFactory
 import android.text.format.DateUtils
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,9 +25,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,9 +42,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -69,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mgba.android.R
 import com.mgba.android.data.RomEntry
+import com.mgba.android.data.RomLibrary
 import com.mgba.android.data.RomPlatform
 import com.mgba.android.data.SaveStateManager
 import com.mgba.android.data.SettingsState
@@ -89,6 +97,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun HomeScreen(
     roms: List<RomEntry>,
+    romLibrary: RomLibrary,
     saveStateManager: SaveStateManager,
     settings: SettingsState,
     coreVersion: String,
@@ -97,12 +106,21 @@ fun HomeScreen(
     onRescanFolders: () -> Unit,
     onPlayRom: (RomEntry) -> Unit,
     onDeleteLegacyRom: (RomEntry) -> Unit,
+    onRenameRom: (RomEntry, String) -> Unit,
+    onPickCustomCover: (RomEntry) -> Unit,
+    onRemoveCustomCover: (RomEntry) -> Unit,
+    onPinShortcut: (RomEntry) -> Unit,
+    onToggleViewMode: () -> Unit,
     onOpenSettings: () -> Unit,
     onPickSyncFolder: () -> Unit,
     onPickBios: () -> Unit,
 ) {
     var pendingDelete by remember { mutableStateOf<RomEntry?>(null) }
+    var optionsRom by remember { mutableStateOf<RomEntry?>(null) }
+    var renamingRom by remember { mutableStateOf<RomEntry?>(null) }
     var selectedFilter by remember { mutableStateOf<RomPlatform?>(null) }
+    val coverRevision by romLibrary.coverRevision.collectAsState()
+    val isGrid = settings.libraryViewMode.uppercase() != "LIST"
 
     val countsByPlatform = remember(roms) {
         roms.groupingBy { it.platform }.eachCount()
@@ -154,6 +172,17 @@ fun HomeScreen(
                     }
                 },
                 actions = {
+                    if (roms.isNotEmpty()) {
+                        IconButton(onClick = onToggleViewMode) {
+                            Icon(
+                                painter = painterResource(
+                                    if (isGrid) R.drawable.ic_view_list else R.drawable.ic_grid_view
+                                ),
+                                contentDescription = if (isGrid) "Switch to list view" else "Switch to grid view",
+                                tint = TextPrimary,
+                            )
+                        }
+                    }
                     if (settings.romFolders.isNotEmpty()) {
                         IconButton(onClick = onRescanFolders) {
                             Icon(
@@ -177,8 +206,8 @@ fun HomeScreen(
             if (roms.isNotEmpty()) {
                 ExtendedFloatingActionButton(
                     onClick = onAddRomFolder,
-                    containerColor = AccentViolet,
-                    contentColor = Color(0xFF0D0B1E),
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                     icon = { Icon(painterResource(R.drawable.ic_folder_open), contentDescription = null) },
                     text = { Text("Add Folder", fontWeight = FontWeight.SemiBold) },
                 )
@@ -292,7 +321,7 @@ fun HomeScreen(
                             Text("Show all games", color = MaterialTheme.colorScheme.primary)
                         }
                     }
-                } else {
+                } else if (isGrid) {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(2),
                         modifier = Modifier.fillMaxSize(),
@@ -308,19 +337,137 @@ fun HomeScreen(
                         items(filteredRoms, key = { it.id }) { rom ->
                             RomGridCard(
                                 rom = rom,
+                                romLibrary = romLibrary,
                                 saveStateManager = saveStateManager,
+                                coverRevision = coverRevision,
                                 onPlay = { onPlayRom(rom) },
-                                onDeleteLegacy = if (rom.isLocalLegacy) {
-                                    { pendingDelete = rom }
-                                } else {
-                                    null
-                                },
+                                onOpenOptions = { optionsRom = rom },
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 6.dp,
+                            bottom = 96.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(filteredRoms, key = { it.id }) { rom ->
+                            RomListRow(
+                                rom = rom,
+                                romLibrary = romLibrary,
+                                saveStateManager = saveStateManager,
+                                coverRevision = coverRevision,
+                                onPlay = { onPlayRom(rom) },
+                                onOpenOptions = { optionsRom = rom },
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    optionsRom?.let { rom ->
+        val hasCustomCover = remember(rom.baseName, coverRevision) { romLibrary.hasCustomCover(rom) }
+        AlertDialog(
+            onDismissRequest = { optionsRom = null },
+            containerColor = SurfaceElevated,
+            title = {
+                Text(
+                    text = rom.displayName,
+                    color = TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    GameOptionRow(R.drawable.ic_play_arrow, "Play game") {
+                        optionsRom = null
+                        onPlayRom(rom)
+                    }
+                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.6f))
+                    GameOptionRow(R.drawable.ic_edit, "Rename game") {
+                        optionsRom = null
+                        renamingRom = rom
+                    }
+                    GameOptionRow(R.drawable.ic_image, "Set custom cover") {
+                        optionsRom = null
+                        onPickCustomCover(rom)
+                    }
+                    if (hasCustomCover) {
+                        GameOptionRow(R.drawable.ic_delete_outline, "Remove custom cover") {
+                            optionsRom = null
+                            onRemoveCustomCover(rom)
+                        }
+                    }
+                    GameOptionRow(R.drawable.ic_push_pin, "Pin shortcut to home screen") {
+                        optionsRom = null
+                        onPinShortcut(rom)
+                    }
+                    if (rom.isLocalLegacy) {
+                        HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.6f))
+                        GameOptionRow(
+                            R.drawable.ic_delete_outline,
+                            "Remove local copy",
+                            tint = MaterialTheme.colorScheme.error,
+                        ) {
+                            optionsRom = null
+                            pendingDelete = rom
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { optionsRom = null }) {
+                    Text("Close", color = TextMuted)
+                }
+            },
+        )
+    }
+
+    renamingRom?.let { rom ->
+        var text by remember(rom.id) { mutableStateOf(rom.displayName) }
+        AlertDialog(
+            onDismissRequest = { renamingRom = null },
+            containerColor = SurfaceElevated,
+            title = { Text("Rename game", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        label = { Text("Display title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        onClick = { text = rom.baseName },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text("Reset to filename", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onRenameRom(rom, text)
+                    renamingRom = null
+                }) {
+                    Text("Save", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingRom = null }) {
+                    Text("Cancel", color = TextMuted)
+                }
+            },
+        )
     }
 
     pendingDelete?.let { entry ->
@@ -352,6 +499,58 @@ fun HomeScreen(
 }
 
 @Composable
+private fun GameOptionRow(
+    @DrawableRes iconRes: Int,
+    label: String,
+    tint: Color = TextPrimary,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = if (tint == TextPrimary) MaterialTheme.colorScheme.primary else tint,
+            modifier = Modifier.size(19.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(text = label, color = tint, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun rememberRomArtwork(
+    rom: RomEntry,
+    romLibrary: RomLibrary,
+    saveStateManager: SaveStateManager,
+    coverRevision: Int,
+): Pair<Bitmap?, Boolean> {
+    val pair by produceState<Pair<Bitmap?, Boolean>>(
+        initialValue = null to false,
+        rom.baseName,
+        rom.lastPlayedMs,
+        coverRevision,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val customFile = romLibrary.customCoverFile(rom.baseName)
+            if (customFile.exists()) {
+                val bmp = runCatching { BitmapFactory.decodeFile(customFile.absolutePath) }.getOrNull()
+                if (bmp != null) return@withContext bmp to true
+            }
+            val thumbFile = saveStateManager.latestThumbnailFile(rom.baseName) ?: return@withContext null to false
+            runCatching { BitmapFactory.decodeFile(thumbFile.absolutePath) }.getOrNull() to false
+        }
+    }
+    return pair
+}
+
+@Composable
 private fun PlatformFilterChip(
     label: String,
     selected: Boolean,
@@ -380,7 +579,7 @@ private fun PlatformFilterChip(
             enabled = true,
             selected = selected,
             borderColor = OutlineSubtle,
-            selectedBorderColor = AccentViolet.copy(alpha = 0.55f),
+            selectedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
             borderWidth = 1.dp,
         ),
     )
@@ -424,49 +623,131 @@ private fun StatusPill(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun RomGridCard(
+private fun RomListRow(
     rom: RomEntry,
+    romLibrary: RomLibrary,
     saveStateManager: SaveStateManager,
+    coverRevision: Int,
     onPlay: () -> Unit,
-    onDeleteLegacy: (() -> Unit)?,
+    onOpenOptions: () -> Unit,
 ) {
     val badgeColor = when (rom.platform) {
         RomPlatform.GBA -> AccentViolet
         RomPlatform.GBC -> AccentCyan
         RomPlatform.GB -> AccentEmerald
     }
+    val (bmp, isCustomCover) = rememberRomArtwork(rom, romLibrary, saveStateManager, coverRevision)
+    val metaText = rememberRomMeta(rom)
 
-    val thumbnail by produceState<Bitmap?>(initialValue = null, rom.baseName, rom.lastPlayedMs) {
-        value = withContext(Dispatchers.IO) {
-            val file = saveStateManager.latestThumbnailFile(rom.baseName) ?: return@withContext null
-            runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, OutlineSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = onOpenOptions,
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(78.dp)
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0D101B)),
+            ) {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = rom.displayName,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = if (isCustomCover) FilterQuality.Medium else FilterQuality.None,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    CartridgeBanner(platform = rom.platform, accent = badgeColor)
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = rom.displayName,
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = rom.platform.label,
+                        color = badgeColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                    if (rom.hasRtc) {
+                        Text(
+                            text = "RTC",
+                            color = AccentAmber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Text(
+                        text = metaText,
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onOpenOptions,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_more_vert),
+                    contentDescription = "Game options",
+                    tint = TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
+}
 
-    val sizeLabel = remember(rom.sizeBytes) {
-        when {
-            rom.sizeBytes <= 0L -> ""
-            rom.sizeBytes >= 1024L * 1024L -> "%.1f MB".format(rom.sizeBytes / (1024.0 * 1024.0))
-            else -> "${rom.sizeBytes / 1024L} KB"
-        }
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RomGridCard(
+    rom: RomEntry,
+    romLibrary: RomLibrary,
+    saveStateManager: SaveStateManager,
+    coverRevision: Int,
+    onPlay: () -> Unit,
+    onOpenOptions: () -> Unit,
+) {
+    val badgeColor = when (rom.platform) {
+        RomPlatform.GBA -> AccentViolet
+        RomPlatform.GBC -> AccentCyan
+        RomPlatform.GB -> AccentEmerald
     }
-    val lastPlayed = remember(rom.lastPlayedMs) {
-        if (rom.lastPlayedMs > 0L) {
-            DateUtils.getRelativeTimeSpanString(rom.lastPlayedMs).toString()
-        } else {
-            "Unplayed"
-        }
-    }
-    val metaText = remember(sizeLabel, lastPlayed) {
-        if (sizeLabel.isNotEmpty() && rom.lastPlayedMs > 0L) {
-            "$sizeLabel • $lastPlayed"
-        } else if (sizeLabel.isNotEmpty()) {
-            "$sizeLabel • New"
-        } else {
-            lastPlayed
-        }
-    }
+    val (bmp, isCustomCover) = rememberRomArtwork(rom, romLibrary, saveStateManager, coverRevision)
+    val metaText = rememberRomMeta(rom)
 
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -475,26 +756,27 @@ private fun RomGridCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onPlay),
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = onOpenOptions,
+            ),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top artwork: latest save-state screenshot or styled cartridge banner.
+            // Top artwork: custom cover, latest save-state screenshot, or styled cartridge banner.
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(3f / 2f)
                     .background(BgDeep),
             ) {
-                val bmp = thumbnail
                 if (bmp != null) {
                     Image(
                         bitmap = bmp.asImageBitmap(),
                         contentDescription = rom.displayName,
                         contentScale = ContentScale.Crop,
-                        filterQuality = FilterQuality.None,
+                        filterQuality = if (isCustomCover) FilterQuality.Medium else FilterQuality.None,
                         modifier = Modifier.fillMaxSize(),
                     )
-                    // Subtle top scrim so overlay pills remain crisp on bright screenshots.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -532,50 +814,46 @@ private fun RomGridCard(
                     )
                 }
 
-                // RTC / legacy badge cluster (top-right)
-                if (rom.hasRtc || rom.isLocalLegacy) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (rom.hasRtc) {
-                            Surface(
-                                color = Color(0xCC1E170A),
-                                shape = RoundedCornerShape(7.dp),
-                                border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.6f)),
-                            ) {
-                                Text(
-                                    text = "RTC",
-                                    color = AccentAmber,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
+                // RTC badge + Options button cluster (top-right)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (rom.hasRtc) {
+                        Surface(
+                            color = Color(0xCC1E170A),
+                            shape = RoundedCornerShape(7.dp),
+                            border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.6f)),
+                        ) {
+                            Text(
+                                text = "RTC",
+                                color = AccentAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
                         }
-                        if (onDeleteLegacy != null) {
-                            Surface(
-                                color = Color(0xCC0D101B),
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onDeleteLegacy),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_delete_outline),
-                                        contentDescription = "Remove local copy",
-                                        tint = TextPrimary,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                }
-                            }
+                    }
+                    Surface(
+                        color = Color(0xAA0D101B),
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenOptions),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_more_vert),
+                                contentDescription = "Game options",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
                         }
                     }
                 }
@@ -629,6 +907,33 @@ private fun RomGridCard(
 }
 
 @Composable
+private fun rememberRomMeta(rom: RomEntry): String {
+    val sizeLabel = remember(rom.sizeBytes) {
+        when {
+            rom.sizeBytes <= 0L -> ""
+            rom.sizeBytes >= 1024L * 1024L -> "%.1f MB".format(rom.sizeBytes / (1024.0 * 1024.0))
+            else -> "${rom.sizeBytes / 1024L} KB"
+        }
+    }
+    val lastPlayed = remember(rom.lastPlayedMs) {
+        if (rom.lastPlayedMs > 0L) {
+            DateUtils.getRelativeTimeSpanString(rom.lastPlayedMs).toString()
+        } else {
+            "Unplayed"
+        }
+    }
+    return remember(sizeLabel, lastPlayed, rom.lastPlayedMs) {
+        if (sizeLabel.isNotEmpty() && rom.lastPlayedMs > 0L) {
+            "$sizeLabel • $lastPlayed"
+        } else if (sizeLabel.isNotEmpty()) {
+            "$sizeLabel • New"
+        } else {
+            lastPlayed
+        }
+    }
+}
+
+@Composable
 private fun CartridgeBanner(
     platform: RomPlatform,
     accent: Color,
@@ -641,7 +946,6 @@ private fun CartridgeBanner(
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(bgTop, bgBottom))),
     ) {
-        // Subtle cartridge grip ridges near the top edge.
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -659,7 +963,6 @@ private fun CartridgeBanner(
             }
         }
 
-        // Recessed inner cartridge label plate.
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -703,7 +1006,6 @@ private fun CartridgeBanner(
             }
         }
 
-        // Bottom contact notch hint.
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -737,7 +1039,7 @@ private fun EmptyLibraryState(
             Icon(
                 painter = painterResource(R.drawable.ic_gamepad),
                 contentDescription = null,
-                tint = AccentViolet,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(40.dp),
             )
         }
@@ -760,8 +1062,8 @@ private fun EmptyLibraryState(
         Button(
             onClick = onAddRomFolder,
             colors = ButtonDefaults.buttonColors(
-                containerColor = AccentViolet,
-                contentColor = Color(0xFF0D0B1E),
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
             ),
             shape = RoundedCornerShape(14.dp),
             contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),

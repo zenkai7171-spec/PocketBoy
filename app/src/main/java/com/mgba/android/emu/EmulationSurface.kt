@@ -11,12 +11,13 @@ import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
  * Hardware-accelerated OpenGL ES 2.0 viewport for libmgba's 256x256 backing texture.
- * Preserves exact GBA (3:2) / GB (10:9) aspect ratio with optional nearest-neighbor
- * filtering, subtle LCD pixel grid shader, and GL-thread-only EGL swap interval control.
+ * Supports Fit / Integer / Stretch scaling modes, Nearest / Linear / Sharp Bilinear / FXAA
+ * shader filters, optional LCD pixel grid, GBA color correction, and GL-thread VSync control.
  */
 class EmulationSurfaceView(
     context: Context,
@@ -42,12 +43,14 @@ class EmulationSurfaceView(
     }
 
     fun updateDisplayOptions(
-        nearestFilter: Boolean,
+        shaderFilter: String,
+        scaleMode: String,
         lcdGrid: Boolean,
         gbaColorCorrection: Boolean,
         vsyncEnabled: Boolean,
     ) {
-        renderer.nearestFilter = nearestFilter
+        renderer.shaderFilter = shaderFilter
+        renderer.scaleMode = scaleMode
         renderer.lcdGrid = lcdGrid
         renderer.gbaColorCorrection = gbaColorCorrection
         renderer.vsyncEnabled = vsyncEnabled
@@ -62,7 +65,8 @@ class EmulationSurfaceView(
         private val engine: EmulationEngine,
     ) : Renderer {
 
-        @Volatile var nearestFilter: Boolean = true
+        @Volatile var shaderFilter: String = "NEAREST"
+        @Volatile var scaleMode: String = "FIT"
         @Volatile var lcdGrid: Boolean = false
         @Volatile var gbaColorCorrection: Boolean = false
         @Volatile var vsyncEnabled: Boolean = false
@@ -76,7 +80,9 @@ class EmulationSurfaceView(
         private var uTexLoc = -1
         private var uGridLoc = -1
         private var uColorCorrectionLoc = -1
-        private var uSourceSizeLoc = -1
+        private var uTexSizeLoc = -1
+        private var uFilterModeLoc = -1
+        private var uScaleFactorLoc = -1
 
         private var surfaceW = 1
         private var surfaceH = 1
@@ -122,7 +128,9 @@ class EmulationSurfaceView(
             uTexLoc = GLES20.glGetUniformLocation(program, "uTexture")
             uGridLoc = GLES20.glGetUniformLocation(program, "uLcdGrid")
             uColorCorrectionLoc = GLES20.glGetUniformLocation(program, "uColorCorrection")
-            uSourceSizeLoc = GLES20.glGetUniformLocation(program, "uTexSize")
+            uTexSizeLoc = GLES20.glGetUniformLocation(program, "uTexSize")
+            uFilterModeLoc = GLES20.glGetUniformLocation(program, "uFilterMode")
+            uScaleFactorLoc = GLES20.glGetUniformLocation(program, "uScaleFactor")
 
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
@@ -131,7 +139,7 @@ class EmulationSurfaceView(
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            applyFilter(nearestFilter)
+            applyFilter(shaderFilter == "NEAREST")
 
             GLES20.glTexImage2D(
                 GLES20.GL_TEXTURE_2D,
@@ -161,28 +169,54 @@ class EmulationSurfaceView(
             val frameW = if (status.width > 0) status.width else 240
             val frameH = if (status.height > 0) status.height else 160
 
-            // Compute aspect-preserving viewport centered inside the live EGL surface.
-            val srcAspect = frameW.toFloat() / frameH.toFloat()
-            val dstAspect = surfaceW.toFloat() / surfaceH.toFloat()
             val vpW: Int
             val vpH: Int
-            if (abs(dstAspect - srcAspect) < 0.01f) {
-                vpW = surfaceW
-                vpH = surfaceH
-            } else if (dstAspect > srcAspect) {
-                vpH = surfaceH
-                vpW = (surfaceH * srcAspect).roundToInt().coerceIn(1, surfaceW)
-            } else {
-                vpW = surfaceW
-                vpH = (surfaceW / srcAspect).roundToInt().coerceIn(1, surfaceH)
+            when (scaleMode.uppercase()) {
+                "STRETCH" -> {
+                    vpW = surfaceW
+                    vpH = surfaceH
+                }
+                "INTEGER" -> {
+                    val mult = floor(minOf(surfaceW.toFloat() / frameW, surfaceH.toFloat() / frameH)).toInt()
+                    if (mult >= 1) {
+                        vpW = (frameW * mult).coerceAtMost(surfaceW)
+                        vpH = (frameH * mult).coerceAtMost(surfaceH)
+                    } else {
+                        val srcAspect = frameW.toFloat() / frameH.toFloat()
+                        val dstAspect = surfaceW.toFloat() / surfaceH.toFloat()
+                        if (dstAspect > srcAspect) {
+                            vpH = surfaceH
+                            vpW = (surfaceH * srcAspect).roundToInt().coerceIn(1, surfaceW)
+                        } else {
+                            vpW = surfaceW
+                            vpH = (surfaceW / srcAspect).roundToInt().coerceIn(1, surfaceH)
+                        }
+                    }
+                }
+                else -> {
+                    val srcAspect = frameW.toFloat() / frameH.toFloat()
+                    val dstAspect = surfaceW.toFloat() / surfaceH.toFloat()
+                    if (abs(dstAspect - srcAspect) < 0.01f) {
+                        vpW = surfaceW
+                        vpH = surfaceH
+                    } else if (dstAspect > srcAspect) {
+                        vpH = surfaceH
+                        vpW = (surfaceH * srcAspect).roundToInt().coerceIn(1, surfaceW)
+                    } else {
+                        vpW = surfaceW
+                        vpH = (surfaceW / srcAspect).roundToInt().coerceIn(1, surfaceH)
+                    }
+                }
             }
             val vpX = (surfaceW - vpW) / 2
             val vpY = (surfaceH - vpH) / 2
             GLES20.glViewport(vpX, vpY, vpW, vpH)
 
-            if (lastTexFilterNearest != nearestFilter) {
+            val filter = shaderFilter.uppercase()
+            val useNearest = filter == "NEAREST"
+            if (lastTexFilterNearest != useNearest) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-                applyFilter(nearestFilter)
+                applyFilter(useNearest)
             }
 
             engine.native.uploadTexture(textureId)
@@ -198,14 +232,24 @@ class EmulationSurfaceView(
             texCoordBuffer.put(texCoordArray)
             texCoordBuffer.position(0)
 
+            val filterModeInt = when (filter) {
+                "SHARP_BILINEAR" -> 2
+                "FXAA" -> 3
+                else -> 0 // NEAREST / LINEAR handled by GL texture filter
+            }
+            val scaleX = maxOf(1f, vpW.toFloat() / frameW.toFloat())
+            val scaleY = maxOf(1f, vpH.toFloat() / frameH.toFloat())
+
             GLES20.glUseProgram(program)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
             GLES20.glUniform1i(uTexLoc, 0)
+            GLES20.glUniform1i(uFilterModeLoc, filterModeInt)
+            GLES20.glUniform2f(uScaleFactorLoc, scaleX, scaleY)
             GLES20.glUniform1f(uGridLoc, if (lcdGrid) 1.0f else 0.0f)
             val applyColorFix = gbaColorCorrection && status.platform == MgbaNative.PLATFORM_GBA
             GLES20.glUniform1f(uColorCorrectionLoc, if (applyColorFix) 1.0f else 0.0f)
-            GLES20.glUniform2f(uSourceSizeLoc, MgbaNative.MAX_TEX_SIZE.toFloat(), MgbaNative.MAX_TEX_SIZE.toFloat())
+            GLES20.glUniform2f(uTexSizeLoc, MgbaNative.MAX_TEX_SIZE.toFloat(), MgbaNative.MAX_TEX_SIZE.toFloat())
 
             vertexBuffer.position(0)
             GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -288,12 +332,78 @@ class EmulationSurfaceView(
             precision mediump float;
             varying vec2 vTexCoord;
             uniform sampler2D uTexture;
+            uniform int uFilterMode;
+            uniform vec2 uScaleFactor;
             uniform float uLcdGrid;
             uniform float uColorCorrection;
             uniform vec2 uTexSize;
+
+            float luma(vec3 c) {
+                return dot(c, vec3(0.299, 0.587, 0.114));
+            }
+
+            vec3 sampleSharpBilinear(vec2 uv) {
+                vec2 texel = uv * uTexSize;
+                vec2 region = floor(texel + 0.5);
+                vec2 frac = texel - region;
+                vec2 s = clamp(frac * uScaleFactor, -0.5, 0.5);
+                vec2 sharpUv = (region + s) / uTexSize;
+                return texture2D(uTexture, sharpUv).rgb;
+            }
+
+            vec3 sampleFxaa(vec2 uv) {
+                vec2 inv = 1.0 / uTexSize;
+                vec3 rgbM  = texture2D(uTexture, uv).rgb;
+                vec3 rgbNW = texture2D(uTexture, uv + vec2(-1.0, -1.0) * inv).rgb;
+                vec3 rgbNE = texture2D(uTexture, uv + vec2( 1.0, -1.0) * inv).rgb;
+                vec3 rgbSW = texture2D(uTexture, uv + vec2(-1.0,  1.0) * inv).rgb;
+                vec3 rgbSE = texture2D(uTexture, uv + vec2( 1.0,  1.0) * inv).rgb;
+
+                float lumaM  = luma(rgbM);
+                float lumaNW = luma(rgbNW);
+                float lumaNE = luma(rgbNE);
+                float lumaSW = luma(rgbSW);
+                float lumaSE = luma(rgbSE);
+
+                float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+                float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+                if (lumaMax - lumaMin < 0.05) {
+                    return rgbM;
+                }
+
+                vec2 dir;
+                dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+                dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+
+                float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
+                float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+                dir = clamp(dir * rcpDirMin, vec2(-4.0), vec2(4.0)) * inv * 0.65;
+
+                vec3 rgbA = 0.5 * (
+                    texture2D(uTexture, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+                    texture2D(uTexture, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+                );
+                vec3 rgbB = rgbA * 0.5 + 0.25 * (
+                    texture2D(uTexture, uv + dir * -0.5).rgb +
+                    texture2D(uTexture, uv + dir *  0.5).rgb
+                );
+
+                float lumaB = luma(rgbB);
+                if (lumaB < lumaMin || lumaB > lumaMax) {
+                    return rgbA;
+                }
+                return rgbB;
+            }
+
             void main() {
-                vec4 col = texture2D(uTexture, vTexCoord);
-                vec3 rgb = col.rgb;
+                vec3 rgb;
+                if (uFilterMode == 2) {
+                    rgb = sampleSharpBilinear(vTexCoord);
+                } else if (uFilterMode == 3) {
+                    rgb = sampleFxaa(vTexCoord);
+                } else {
+                    rgb = texture2D(uTexture, vTexCoord).rgb;
+                }
                 if (uColorCorrection > 0.5) {
                     // Approximate original GBA reflective LCD gamut/gamma on modern sRGB screens.
                     vec3 c = pow(clamp(rgb, 0.0, 1.0), vec3(2.2));

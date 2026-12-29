@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -47,6 +49,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,8 +70,11 @@ import com.mgba.android.R
 import com.mgba.android.data.AppSettings
 import com.mgba.android.data.RomFolder
 import com.mgba.android.data.SettingsState
+import com.mgba.android.emu.GamepadButtonSpec
+import com.mgba.android.emu.GamepadInputManager
 import com.mgba.android.emu.GbPalettePreset
 import com.mgba.android.ui.theme.AccentAmber
+import com.mgba.android.ui.theme.AccentEmerald
 import com.mgba.android.ui.theme.AccentViolet
 import com.mgba.android.ui.theme.BgDeep
 import com.mgba.android.ui.theme.OutlineSubtle
@@ -81,6 +88,7 @@ import com.mgba.android.ui.theme.TextPrimary
 fun SettingsScreen(
     settings: SettingsState,
     appSettings: AppSettings,
+    gamepadInputManager: GamepadInputManager,
     coreVersion: String,
     legacyCopyBytes: Long,
     gbPalettePresets: List<GbPalettePreset>,
@@ -97,13 +105,21 @@ fun SettingsScreen(
 ) {
     var pendingRemoveFolder by remember { mutableStateOf<RomFolder?>(null) }
     var paletteDialogOpen by remember { mutableStateOf(false) }
+    var remapDialogOpen by remember { mutableStateOf(false) }
+    var capturingSpec by remember { mutableStateOf<GamepadButtonSpec?>(null) }
+    val gamepadConnected by gamepadInputManager.isGamepadConnected.collectAsState()
+    val gamepadName by gamepadInputManager.connectedName.collectAsState()
     val hasBios = settings.biosFileName != null
+
+    DisposableEffect(Unit) {
+        onDispose { gamepadInputManager.cancelRemapCapture() }
+    }
 
     val tonalButtonColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
     )
-    val outlinedButtonBorder = BorderStroke(1.dp, AccentViolet.copy(alpha = 0.45f))
+    val outlinedButtonBorder = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
     val outlinedButtonColors = ButtonDefaults.outlinedButtonColors(
         contentColor = MaterialTheme.colorScheme.primary,
     )
@@ -433,13 +449,107 @@ fun SettingsScreen(
             }
 
             item {
-                SettingsSection(title = "Display") {
+                SettingsSection(title = "Appearance & Behavior") {
+                    Text("Theme mode", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("SYSTEM" to "System", "LIGHT" to "Light", "DARK" to "Dark").forEach { (mode, label) ->
+                            FilterChip(
+                                selected = settings.themeMode.equals(mode, ignoreCase = true),
+                                onClick = { appSettings.setThemeMode(mode) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    RowDivider(verticalPadding = 8.dp)
+                    Text("Screen orientation", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("AUTO" to "Auto", "PORTRAIT" to "Portrait", "LANDSCAPE" to "Landscape").forEach { (lock, label) ->
+                            FilterChip(
+                                selected = settings.orientationLock.equals(lock, ignoreCase = true),
+                                onClick = { appSettings.setOrientationLock(lock) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    RowDivider()
                     SwitchRow(
-                        title = "Crisp nearest-neighbor pixels",
-                        subtitle = "Disable for smoother bilinear scaling.",
-                        checked = settings.nearestFilter,
-                        onCheckedChange = appSettings::setNearestFilter,
+                        title = "Resume last game on launch",
+                        subtitle = "Automatically launch the most recently played ROM when opening Pocket Boy.",
+                        checked = settings.resumeLastGame,
+                        onCheckedChange = appSettings::setResumeLastGame,
                     )
+                }
+            }
+
+            item {
+                SettingsSection(title = "Display") {
+                    Text("Shader filter", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            "NEAREST" to "Nearest",
+                            "LINEAR" to "Linear",
+                            "SHARP_BILINEAR" to "Sharp Bilinear",
+                            "FXAA" to "FXAA",
+                        ).forEach { (filter, label) ->
+                            FilterChip(
+                                selected = settings.shaderFilter.equals(filter, ignoreCase = true),
+                                onClick = { appSettings.setShaderFilter(filter) },
+                                label = { Text(label, maxLines = 1, softWrap = false) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    RowDivider(verticalPadding = 8.dp)
+                    Text("Portrait scaling", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("FIT" to "Fit", "INTEGER" to "Integer", "STRETCH" to "Stretch").forEach { (mode, label) ->
+                            FilterChip(
+                                selected = settings.portraitScaleMode.equals(mode, ignoreCase = true),
+                                onClick = { appSettings.setPortraitScaleMode(mode) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    RowDivider(verticalPadding = 8.dp)
+                    Text("Landscape scaling", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("FIT" to "Fit", "INTEGER" to "Integer", "STRETCH" to "Stretch").forEach { (mode, label) ->
+                            FilterChip(
+                                selected = settings.landscapeScaleMode.equals(mode, ignoreCase = true),
+                                onClick = { appSettings.setLandscapeScaleMode(mode) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
                     RowDivider()
                     SwitchRow(
                         title = "LCD pixel grid overlay",
@@ -479,7 +589,108 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsSection(title = "Gamepad (Bluetooth / USB)") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(if (gamepadConnected) AccentEmerald else TextMuted.copy(alpha = 0.5f)),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (gamepadConnected) {
+                                "Connected: ${gamepadName ?: "Controller"}"
+                            } else {
+                                "No physical controller detected"
+                            },
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    RowDivider(verticalPadding = 8.dp)
+                    SwitchRow(
+                        title = "Auto-hide touch controls when gamepad connected",
+                        subtitle = "Automatically hides on-screen buttons while a Bluetooth or USB controller is attached.",
+                        checked = settings.autoHideTouchOnGamepad,
+                        onCheckedChange = appSettings::setAutoHideTouchOnGamepad,
+                    )
+                    RowDivider(verticalPadding = 8.dp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { remapDialogOpen = true },
+                            colors = tonalButtonColors,
+                            shape = buttonShape,
+                        ) {
+                            Icon(painterResource(R.drawable.ic_gamepad), contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Remap Buttons")
+                        }
+                        OutlinedButton(
+                            onClick = appSettings::resetGamepadKeyMap,
+                            colors = outlinedButtonColors,
+                            border = outlinedButtonBorder,
+                            shape = buttonShape,
+                        ) {
+                            Text("Reset")
+                        }
+                    }
+                }
+            }
+
+            item {
                 SettingsSection(title = "Touch Controls") {
+                    Text("Directional input", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !settings.useVirtualJoystick,
+                            onClick = { appSettings.setUseVirtualJoystick(false) },
+                            label = { Text("D-Pad") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                        )
+                        FilterChip(
+                            selected = settings.useVirtualJoystick,
+                            onClick = { appSettings.setUseVirtualJoystick(true) },
+                            label = { Text("Virtual Joystick") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                        )
+                    }
+                    RowDivider(verticalPadding = 8.dp)
+                    Text("Auto-hide after inactivity", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = "Controls fade out after no touch; tap anywhere to show them again.",
+                        color = TextMuted,
+                        fontSize = 11.5.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0 to "Off", 3 to "3s", 5 to "5s", 10 to "10s").forEach { (sec, label) ->
+                            FilterChip(
+                                selected = settings.touchAutoHideSeconds == sec,
+                                onClick = { appSettings.setTouchAutoHideSeconds(sec) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    RowDivider()
                     SwitchRow(
                         title = "Haptic feedback",
                         subtitle = "Subtle vibration on button presses.",
@@ -502,6 +713,13 @@ fun SettingsScreen(
                         valueRange = 0.75f..1.35f,
                         onValueChange = appSettings::setButtonScale,
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Tip: Open the in-game pause menu and tap \"Edit Layout\" to drag & resize buttons separately for GB/GBC vs GBA and Portrait vs Landscape.",
+                        color = TextMuted,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
                 }
             }
 
@@ -523,6 +741,102 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (remapDialogOpen) {
+        AlertDialog(
+            onDismissRequest = {
+                gamepadInputManager.cancelRemapCapture()
+                capturingSpec = null
+                remapDialogOpen = false
+            },
+            containerColor = SurfaceElevated,
+            title = { Text("Gamepad Button Mapping", color = TextPrimary) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                ) {
+                    capturingSpec?.let { spec ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                        ) {
+                            Text(
+                                text = "Press a button on your gamepad for ${spec.label}…",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(GamepadInputManager.BUTTON_SPECS, key = { it.id }) { spec ->
+                            val currentCode = settings.gamepadKeyMap[spec.keyBit] ?: spec.defaultKeyCode
+                            val isCapturing = capturingSpec?.id == spec.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (isCapturing) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                        else Color.Transparent
+                                    )
+                                    .clickable {
+                                        capturingSpec = spec
+                                        gamepadInputManager.startRemapCapture { capturedKeyCode ->
+                                            appSettings.setGamepadButtonMapping(spec.keyBit, capturedKeyCode)
+                                            capturingSpec = null
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(spec.label, color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Surface(
+                                    color = SurfaceCard,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, if (isCapturing) AccentViolet else OutlineSubtle),
+                                ) {
+                                    Text(
+                                        text = if (isCapturing) "Waiting…" else GamepadInputManager.keyCodeLabel(currentCode),
+                                        color = if (isCapturing) AccentViolet else TextMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    gamepadInputManager.cancelRemapCapture()
+                    capturingSpec = null
+                    appSettings.resetGamepadKeyMap()
+                }) {
+                    Text("Reset Defaults", color = TextMuted)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    gamepadInputManager.cancelRemapCapture()
+                    capturingSpec = null
+                    remapDialogOpen = false
+                }) {
+                    Text("Done", color = MaterialTheme.colorScheme.primary)
+                }
+            },
+        )
     }
 
     if (paletteDialogOpen) {
