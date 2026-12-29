@@ -2,6 +2,8 @@ package com.mgba.android.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,10 +15,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -62,6 +66,7 @@ import com.mgba.android.R
 import com.mgba.android.data.AppSettings
 import com.mgba.android.data.RomFolder
 import com.mgba.android.data.SettingsState
+import com.mgba.android.emu.GbPalettePreset
 import com.mgba.android.ui.theme.AccentAmber
 import com.mgba.android.ui.theme.AccentViolet
 import com.mgba.android.ui.theme.BgDeep
@@ -78,6 +83,9 @@ fun SettingsScreen(
     appSettings: AppSettings,
     coreVersion: String,
     legacyCopyBytes: Long,
+    gbPalettePresets: List<GbPalettePreset>,
+    onGbPaletteSelected: (Int) -> Unit,
+    onSgbBordersChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
     onAddRomFolder: () -> Unit,
     onRemoveRomFolder: (String) -> Unit,
@@ -88,6 +96,7 @@ fun SettingsScreen(
     onClearBios: () -> Unit,
 ) {
     var pendingRemoveFolder by remember { mutableStateOf<RomFolder?>(null) }
+    var paletteDialogOpen by remember { mutableStateOf(false) }
     val hasBios = settings.biosFileName != null
 
     val tonalButtonColors = ButtonDefaults.filledTonalButtonColors(
@@ -357,6 +366,73 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsSection(title = "Game Boy / Game Boy Color") {
+                    Text("Hardware model", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = "Applies on next game launch or reset.",
+                        color = TextMuted,
+                        fontSize = 11.5.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("AUTO" to "Auto", "DMG" to "DMG", "CGB" to "CGB", "AGB" to "AGB").forEach { (model, label) ->
+                            FilterChip(
+                                selected = settings.gbModel.equals(model, ignoreCase = true),
+                                onClick = { appSettings.setGbModel(model) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    RowDivider(verticalPadding = 8.dp)
+                    val selectedPreset = gbPalettePresets.firstOrNull { it.index == settings.gbPaletteIndex }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { paletteDialogOpen = true }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("DMG color palette", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = selectedPreset?.name ?: "Default",
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        if (selectedPreset != null && selectedPreset.swatch.size >= 4) {
+                            PaletteSwatchRow(selectedPreset.swatch)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedButton(
+                            onClick = { paletteDialogOpen = true },
+                            colors = outlinedButtonColors,
+                            border = outlinedButtonBorder,
+                            shape = buttonShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("Choose", fontSize = 12.sp)
+                        }
+                    }
+                    RowDivider()
+                    SwitchRow(
+                        title = "Super Game Boy borders",
+                        subtitle = "Show cartridge borders on supported GB titles (256×224).",
+                        checked = settings.sgbBorders,
+                        onCheckedChange = onSgbBordersChanged,
+                    )
+                }
+            }
+
+            item {
                 SettingsSection(title = "Display") {
                     SwitchRow(
                         title = "Crisp nearest-neighbor pixels",
@@ -384,6 +460,13 @@ fun SettingsScreen(
                         subtitle = "Sets EGL swap interval on the render thread (0 during Fast-Forward). Audio sync stays master clock.",
                         checked = settings.vsyncEnabled,
                         onCheckedChange = appSettings::setVsyncEnabled,
+                    )
+                    RowDivider()
+                    SwitchRow(
+                        title = "Enable rewind buffer",
+                        subtitle = "Records a ring buffer so you can hold Rewind in-game to step backward.",
+                        checked = settings.rewindEnabled,
+                        onCheckedChange = appSettings::setRewindEnabled,
                     )
                     RowDivider()
                     SwitchRow(
@@ -442,6 +525,94 @@ fun SettingsScreen(
         }
     }
 
+    if (paletteDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { paletteDialogOpen = false },
+            containerColor = SurfaceElevated,
+            title = { Text("DMG Color Palette", color = TextPrimary) },
+            text = {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    item {
+                        val isSelected = settings.gbPaletteIndex == -1
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    onGbPaletteSelected(-1)
+                                    paletteDialogOpen = false
+                                }
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Default (Core)",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (isSelected) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check_circle),
+                                    contentDescription = "Selected",
+                                    tint = AccentViolet,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                    items(gbPalettePresets, key = { it.index }) { preset ->
+                        val isSelected = settings.gbPaletteIndex == preset.index
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    onGbPaletteSelected(preset.index)
+                                    paletteDialogOpen = false
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = preset.name,
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            if (preset.swatch.size >= 4) {
+                                PaletteSwatchRow(preset.swatch)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { paletteDialogOpen = false }) {
+                    Text("Close", color = MaterialTheme.colorScheme.primary)
+                }
+            },
+        )
+    }
+
     pendingRemoveFolder?.let { folder ->
         AlertDialog(
             onDismissRequest = { pendingRemoveFolder = null },
@@ -467,6 +638,23 @@ fun SettingsScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun PaletteSwatchRow(colors: IntArray) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .border(1.dp, OutlineSubtle, RoundedCornerShape(4.dp)),
+    ) {
+        colors.take(4).forEach { argb ->
+            Box(
+                modifier = Modifier
+                    .size(width = 12.dp, height = 16.dp)
+                    .background(Color(argb)),
+            )
+        }
     }
 }
 

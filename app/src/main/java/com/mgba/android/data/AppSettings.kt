@@ -32,6 +32,11 @@ data class SettingsState(
     val buttonScale: Float = 1.0f,
     val keepScreenOn: Boolean = true,
     val autoSyncOnPause: Boolean = true,
+    val gbModel: String = "AUTO", // "AUTO", "DMG", "CGB", "AGB"
+    val gbPaletteIndex: Int = -1, // -1 = default, 0..N-1 = libmgba GBColorPresetList index
+    val sgbBorders: Boolean = true,
+    val rewindEnabled: Boolean = true,
+    val solarLevel: Int = 5, // 0..10
 )
 
 class AppSettings(context: Context) {
@@ -74,6 +79,11 @@ class AppSettings(context: Context) {
         buttonScale = prefs.getFloat(KEY_BUTTON_SCALE, 1.0f).coerceIn(0.75f, 1.35f),
         keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true),
         autoSyncOnPause = prefs.getBoolean(KEY_AUTO_SYNC_ON_PAUSE, true),
+        gbModel = prefs.getString(KEY_GB_MODEL, "AUTO") ?: "AUTO",
+        gbPaletteIndex = prefs.getInt(KEY_GB_PALETTE_INDEX, -1),
+        sgbBorders = prefs.getBoolean(KEY_SGB_BORDERS, true),
+        rewindEnabled = prefs.getBoolean(KEY_REWIND_ENABLED, true),
+        solarLevel = prefs.getInt(KEY_SOLAR_LEVEL, 5).coerceIn(0, 10),
     )
 
     private fun update(block: SharedPreferences.Editor.() -> Unit) {
@@ -131,6 +141,11 @@ class AppSettings(context: Context) {
     }
     fun setKeepScreenOn(enabled: Boolean) = update { putBoolean(KEY_KEEP_SCREEN_ON, enabled) }
     fun setAutoSyncOnPause(enabled: Boolean) = update { putBoolean(KEY_AUTO_SYNC_ON_PAUSE, enabled) }
+    fun setGbModel(model: String) = update { putString(KEY_GB_MODEL, model) }
+    fun setGbPaletteIndex(index: Int) = update { putInt(KEY_GB_PALETTE_INDEX, index) }
+    fun setSgbBorders(enabled: Boolean) = update { putBoolean(KEY_SGB_BORDERS, enabled) }
+    fun setRewindEnabled(enabled: Boolean) = update { putBoolean(KEY_REWIND_ENABLED, enabled) }
+    fun setSolarLevel(level: Int) = update { putInt(KEY_SOLAR_LEVEL, level.coerceIn(0, 10)) }
 
     fun getLastSyncedHash(baseName: String): String? =
         prefs.getString("sync_hash_$baseName", null)
@@ -167,5 +182,10 @@ class AppSettings(context: Context) {
         private const val KEY_BUTTON_SCALE = "button_scale"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_AUTO_SYNC_ON_PAUSE = "auto_sync_on_pause"
+        private const val KEY_GB_MODEL = "gb_model"
+        private const val KEY_GB_PALETTE_INDEX = "gb_palette_index"
+        private const val KEY_SGB_BORDERS = "sgb_borders"
+        private const val KEY_REWIND_ENABLED = "rewind_enabled"
+        private const val KEY_SOLAR_LEVEL = "solar_level"
     }
 }

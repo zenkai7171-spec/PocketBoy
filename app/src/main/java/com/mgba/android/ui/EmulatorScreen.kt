@@ -19,6 +19,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -52,11 +56,17 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -87,6 +97,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,6 +111,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.mgba.android.R
 import com.mgba.android.data.AppSettings
+import com.mgba.android.data.CheatEntry
+import com.mgba.android.data.CheatType
 import com.mgba.android.data.SaveStateSlot
 import com.mgba.android.data.SettingsState
 import com.mgba.android.emu.EmulationEngine
@@ -116,6 +129,7 @@ import com.mgba.android.ui.theme.TextMuted
 import com.mgba.android.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -227,7 +241,10 @@ fun EmulatorScreen(
 
     DisposableEffect(engine) {
         engine.setFrameListener { surfaceHolder.value?.notifyNewFrame() }
-        onDispose { engine.setFrameListener(null) }
+        onDispose {
+            engine.setRewindHold(false)
+            engine.setFrameListener(null)
+        }
     }
 
     val btnScale = settings.buttonScale.coerceIn(0.75f, 1.35f)
@@ -278,7 +295,7 @@ fun EmulatorScreen(
                 }
             }
             val topBarAlpha by animateFloatAsState(
-                targetValue = if (topBarActive || status.isFastForward || menuOpen) 1f else 0.38f,
+                targetValue = if (topBarActive || status.isFastForward || status.isRewinding || menuOpen) 1f else 0.38f,
                 animationSpec = tween(durationMillis = 280),
                 label = "topBarAlpha",
             )
@@ -434,6 +451,17 @@ fun EmulatorScreen(
                                     engine.toggleFastForward()
                                 },
                             )
+                            if (settings.rewindEnabled) {
+                                TopStripHoldPill(
+                                    R.drawable.ic_fast_rewind,
+                                    "Rew",
+                                    active = status.isRewinding,
+                                    onHoldChanged = { held ->
+                                        topBarTouchTick++
+                                        engine.setRewindHold(held)
+                                    },
+                                )
+                            }
                             TopStripPill(R.drawable.ic_bookmark_add, "Save", onClick = {
                                 topBarTouchTick++
                                 val ok = engine.saveState(0)
@@ -444,6 +472,14 @@ fun EmulatorScreen(
                                 val ok = engine.loadState(0)
                                 showQuickToast(if (ok) "Loaded Slot 1" else "Slot 1 is empty")
                             })
+                            TopStripIconPill(
+                                iconRes = R.drawable.ic_camera,
+                                contentDescription = "Screenshot",
+                                onClick = {
+                                    topBarTouchTick++
+                                    engine.takeScreenshot()
+                                },
+                            )
                             if (status.fpsEstimate > 0.0) {
                                 Text(
                                     text = "%.1f".format(status.fpsEstimate),
@@ -488,40 +524,48 @@ fun EmulatorScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CompactChipButton(R.drawable.ic_pause, "Menu", onClick = openPauseMenu)
-                        CompactChipButton(R.drawable.ic_bookmark_add, "S1", onClick = {
-                            val ok = engine.saveState(0)
-                            showQuickToast(if (ok) "Saved to Slot 1" else "Save state failed")
-                        })
-                        CompactChipButton(R.drawable.ic_restore, "L1", onClick = {
-                            val ok = engine.loadState(0)
-                            showQuickToast(if (ok) "Loaded Slot 1" else "Slot 1 is empty")
-                        })
+                    CompactChipButton(R.drawable.ic_pause, "Menu", onClick = openPauseMenu)
+                    CompactChipButton(R.drawable.ic_bookmark_add, "S1", onClick = {
+                        val ok = engine.saveState(0)
+                        showQuickToast(if (ok) "Saved to Slot 1" else "Save state failed")
+                    })
+                    CompactChipButton(R.drawable.ic_restore, "L1", onClick = {
+                        val ok = engine.loadState(0)
+                        showQuickToast(if (ok) "Loaded Slot 1" else "Slot 1 is empty")
+                    })
+                    if (settings.rewindEnabled) {
+                        CompactHoldChipButton(
+                            R.drawable.ic_fast_rewind,
+                            "Rew",
+                            active = status.isRewinding,
+                            onHoldChanged = { engine.setRewindHold(it) },
+                        )
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (status.fpsEstimate > 0.0) {
-                            Text(
-                                text = "%.1f fps".format(status.fpsEstimate),
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                        CompactChipButton(
-                            R.drawable.ic_fast_forward,
-                            if (status.isFastForward) "FF ON" else "FF",
-                            active = status.isFastForward,
-                            onClick = { engine.toggleFastForward() },
+                    CompactIconChipButton(
+                        iconRes = R.drawable.ic_camera,
+                        contentDescription = "Screenshot",
+                        onClick = { engine.takeScreenshot() },
+                    )
+                    CompactChipButton(
+                        R.drawable.ic_fast_forward,
+                        if (status.isFastForward) "FF ON" else "FF",
+                        active = status.isFastForward,
+                        onClick = { engine.toggleFastForward() },
+                    )
+                    if (status.fpsEstimate > 0.0) {
+                        Text(
+                            text = "%.1f fps".format(status.fpsEstimate),
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(start = 2.dp),
                         )
                     }
                 }
@@ -639,8 +683,11 @@ fun EmulatorScreen(
     if (menuOpen) {
         var slots by remember(menuOpen, status.rom) { mutableStateOf(engine.listSaveStates()) }
         var pendingDeleteSlot by remember { mutableStateOf<SaveStateSlot?>(null) }
+        var cheatsDialogOpen by remember { mutableStateOf(false) }
+        var cheats by remember(menuOpen, status.rom) { mutableStateOf(engine.listCheats()) }
         val refreshSlots = { slots = engine.listSaveStates() }
         val hasSyncFolder = !settings.saveSyncTreeUri.isNullOrBlank()
+        val enabledCheatsCount = cheats.count { it.enabled }
 
         val tonalButtonColors = ButtonDefaults.filledTonalButtonColors(
             containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -726,7 +773,7 @@ fun EmulatorScreen(
         val controlsBlock: @Composable (Modifier) -> Unit = { mod ->
             Column(
                 modifier = mod,
-                verticalArrangement = Arrangement.spacedBy(if (isLandscape) 8.dp else 10.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isLandscape) 7.dp else 10.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -760,6 +807,112 @@ fun EmulatorScreen(
                             checkedTrackColor = AccentViolet,
                         ),
                     )
+                }
+
+                if (status.hasSolar) {
+                    val solarInteraction = remember { MutableInteractionSource() }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(SurfaceElevated)
+                            .padding(horizontal = 12.dp, vertical = if (isLandscape) 6.dp else 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_wb_sunny),
+                                contentDescription = null,
+                                tint = AccentAmber,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Solar sensor",
+                                fontSize = if (isLandscape) 12.sp else 13.sp,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${settings.solarLevel} / 10",
+                                fontSize = 12.sp,
+                                color = AccentAmber,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Slider(
+                            value = settings.solarLevel.toFloat(),
+                            onValueChange = { engine.setSolarLevel(it.roundToInt()) },
+                            valueRange = 0f..10f,
+                            steps = 9,
+                            interactionSource = solarInteraction,
+                            thumb = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(AccentAmber),
+                                )
+                            },
+                            track = { sliderState ->
+                                SliderDefaults.Track(
+                                    sliderState = sliderState,
+                                    modifier = Modifier.height(5.dp),
+                                    drawStopIndicator = null,
+                                    thumbTrackGapSize = 0.dp,
+                                    colors = SliderDefaults.colors(
+                                        activeTrackColor = AccentAmber,
+                                        inactiveTrackColor = OutlineSubtle,
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = { cheatsDialogOpen = true },
+                        colors = tonalButtonColors,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_code),
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (enabledCheatsCount > 0) "Cheats ($enabledCheatsCount)" else "Cheats",
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { engine.takeScreenshot() },
+                        colors = outlinedButtonColors,
+                        border = outlinedButtonBorder,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_camera),
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("Screenshot", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
+                    }
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -938,6 +1091,22 @@ fun EmulatorScreen(
                                     }
                                 }
                             }
+                            if (status.patchAppliedName != null) {
+                                Surface(
+                                    color = AccentViolet.copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        text = "Patched",
+                                        color = AccentViolet,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
                             if (isLandscape && !status.lastSyncMessage.isNullOrBlank()) {
                                 Text(
                                     text = status.lastSyncMessage.orEmpty(),
@@ -1005,6 +1174,22 @@ fun EmulatorScreen(
             }
         }
 
+        if (cheatsDialogOpen) {
+            CheatsDialog(
+                cheats = cheats,
+                onDismiss = { cheatsDialogOpen = false },
+                onAddCheat = { name, code, type ->
+                    cheats = engine.addCheat(name, code, type)
+                },
+                onToggleCheat = { id, enabled ->
+                    cheats = engine.toggleCheat(id, enabled)
+                },
+                onDeleteCheat = { id ->
+                    cheats = engine.deleteCheat(id)
+                },
+            )
+        }
+
         pendingDeleteSlot?.let { slot ->
             AlertDialog(
                 onDismissRequest = { pendingDeleteSlot = null },
@@ -1033,6 +1218,160 @@ fun EmulatorScreen(
             )
         }
     }
+}
+
+@Composable
+private fun CheatsDialog(
+    cheats: List<CheatEntry>,
+    onDismiss: () -> Unit,
+    onAddCheat: (name: String, code: String, type: CheatType) -> Unit,
+    onToggleCheat: (id: String, enabled: Boolean) -> Unit,
+    onDeleteCheat: (id: String) -> Unit,
+) {
+    var nameInput by remember { mutableStateOf("") }
+    var codeInput by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf(CheatType.AUTO) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceElevated,
+        title = { Text("Cheats", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (cheats.isEmpty()) {
+                    Text(
+                        text = "No cheats saved for this ROM yet. Supports GameShark, Action Replay, CodeBreaker, and Game Genie.",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                    )
+                } else {
+                    cheats.forEach { entry ->
+                        Surface(
+                            color = SurfaceCard,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, OutlineSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.name,
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${entry.type.label} • ${entry.code.replace("\n", " ")}",
+                                        color = TextMuted,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Switch(
+                                    checked = entry.enabled,
+                                    onCheckedChange = { onToggleCheat(entry.id, it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color(0xFF0D0B1E),
+                                        checkedTrackColor = AccentViolet,
+                                    ),
+                                )
+                                IconButton(
+                                    onClick = { onDeleteCheat(entry.id) },
+                                    modifier = Modifier.size(30.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_delete_outline),
+                                        contentDescription = "Delete cheat",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    color = OutlineSubtle.copy(alpha = 0.7f),
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(vertical = 2.dp),
+                )
+
+                Text("Add Cheat", color = AccentViolet, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { nameInput = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = codeInput,
+                    onValueChange = { codeInput = it },
+                    label = { Text("Code (one per line)") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CheatType.entries.forEach { type ->
+                        FilterChip(
+                            selected = selectedType == type,
+                            onClick = { selectedType = type },
+                            label = { Text(type.label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = {
+                        if (codeInput.isNotBlank()) {
+                            onAddCheat(nameInput, codeInput, selectedType)
+                            nameInput = ""
+                            codeInput = ""
+                        }
+                    },
+                    enabled = codeInput.isNotBlank(),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add Cheat")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+    )
 }
 
 @Composable
@@ -1113,6 +1452,80 @@ private fun TopStripPill(
 }
 
 @Composable
+private fun TopStripHoldPill(
+    @DrawableRes iconRes: Int,
+    label: String,
+    active: Boolean = false,
+    onHoldChanged: (Boolean) -> Unit,
+) {
+    Surface(
+        color = if (active) AccentAmber else Color(0x6623283B),
+        shape = CircleShape,
+        border = BorderStroke(1.dp, if (active) Color.White.copy(alpha = 0.45f) else Color(0x33FFFFFF)),
+        modifier = Modifier
+            .clip(CircleShape)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        onHoldChanged(true)
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            onHoldChanged(false)
+                        }
+                    }
+                )
+            },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = label,
+                tint = if (active) Color(0xFF0D0B1E) else Color(0xFFE2E8F0),
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (active) Color(0xFF0D0B1E) else Color(0xFFE2E8F0),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopStripIconPill(
+    @DrawableRes iconRes: Int,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = Color(0x6623283B),
+        shape = CircleShape,
+        border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = contentDescription,
+                tint = Color(0xFFE2E8F0),
+                modifier = Modifier.size(13.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun CompactChipButton(
     @DrawableRes iconRes: Int,
     label: String,
@@ -1128,7 +1541,7 @@ private fun CompactChipButton(
             .clickable(onClick = onClick),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -1145,6 +1558,80 @@ private fun CompactChipButton(
                 color = if (active) Color(0xFF0D0B1E) else TextPrimary,
                 maxLines = 1,
                 softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactHoldChipButton(
+    @DrawableRes iconRes: Int,
+    label: String,
+    active: Boolean = false,
+    onHoldChanged: (Boolean) -> Unit,
+) {
+    Surface(
+        color = if (active) AccentAmber else Color(0xCC1D2233),
+        shape = CircleShape,
+        border = BorderStroke(1.dp, if (active) Color.White.copy(alpha = 0.5f) else OutlineSubtle),
+        modifier = Modifier
+            .clip(CircleShape)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        onHoldChanged(true)
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            onHoldChanged(false)
+                        }
+                    }
+                )
+            },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = label,
+                tint = if (active) Color(0xFF0D0B1E) else TextPrimary,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (active) Color(0xFF0D0B1E) else TextPrimary,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactIconChipButton(
+    @DrawableRes iconRes: Int,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = Color(0xCC1D2233),
+        shape = CircleShape,
+        border = BorderStroke(1.dp, OutlineSubtle),
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Box(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = contentDescription,
+                tint = TextPrimary,
+                modifier = Modifier.size(15.dp),
             )
         }
     }

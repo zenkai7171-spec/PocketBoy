@@ -114,6 +114,35 @@ bool mgba_bridge_get_game_code(const MgbaBridge* bridge, char* out, size_t outSi
 const char* mgba_bridge_get_last_error(const MgbaBridge* bridge);
 void mgba_bridge_get_version(char* out, size_t outSize);
 
+// Soft-patching (IPS / UPS / BPS applied in memory; never modifies original ROM).
+void mgba_bridge_set_pending_patch_fd(MgbaBridge* bridge, int patchFd);
+bool mgba_bridge_was_patch_applied(const MgbaBridge* bridge);
+
+// Cheats (0=Auto, 1=GameShark, 2=Action Replay, 3=CodeBreaker, 4=Game Genie).
+void mgba_bridge_clear_cheats(MgbaBridge* bridge);
+bool mgba_bridge_add_cheat(MgbaBridge* bridge, const char* name, const char* code, int type, bool enabled);
+
+// Cartridge peripherals.
+bool mgba_bridge_has_rumble(const MgbaBridge* bridge);
+bool mgba_bridge_has_rotation(const MgbaBridge* bridge);
+bool mgba_bridge_has_solar(const MgbaBridge* bridge);
+float mgba_bridge_consume_rumble(MgbaBridge* bridge);
+void mgba_bridge_set_rotation(MgbaBridge* bridge, int32_t tiltX, int32_t tiltY, int32_t gyroZ);
+void mgba_bridge_set_solar_level(MgbaBridge* bridge, int level);
+
+// Game Boy / Game Boy Color model, DMG palette presets, and SGB borders.
+void mgba_bridge_set_gb_options(MgbaBridge* bridge, const char* model, int paletteIndex, bool sgbBorders);
+void mgba_bridge_set_gb_palette(MgbaBridge* bridge, int paletteIndex);
+void mgba_bridge_set_sgb_borders(MgbaBridge* bridge, bool enabled);
+int mgba_bridge_get_gb_palette_count(void);
+bool mgba_bridge_get_gb_palette_name(int index, char* out, size_t outSize);
+bool mgba_bridge_get_gb_palette_swatch(int index, uint32_t outColors[4]);
+
+// Rewind ring buffer (diff-compressed snapshots).
+void mgba_bridge_rewind_append(MgbaBridge* bridge);
+bool mgba_bridge_rewind_step(MgbaBridge* bridge, unsigned count);
+int mgba_bridge_rewind_available(const MgbaBridge* bridge);
+
 #ifdef __cplusplus
 }
 #endif

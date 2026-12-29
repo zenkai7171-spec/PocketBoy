@@ -18,10 +18,12 @@ import androidx.lifecycle.lifecycleScope
 import com.mgba.android.data.AppSettings
 import com.mgba.android.data.BiosImportResult
 import com.mgba.android.data.BiosManager
+import com.mgba.android.data.CheatManager
 import com.mgba.android.data.RomEntry
 import com.mgba.android.data.RomLibrary
 import com.mgba.android.data.SaveStateManager
 import com.mgba.android.data.SaveSyncManager
+import com.mgba.android.data.ScreenshotManager
 import com.mgba.android.emu.EmulationEngine
 import com.mgba.android.ui.EmulatorScreen
 import com.mgba.android.ui.HomeScreen
@@ -43,6 +45,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var biosManager: BiosManager
     private lateinit var saveSyncManager: SaveSyncManager
     private lateinit var saveStateManager: SaveStateManager
+    private lateinit var cheatManager: CheatManager
+    private lateinit var screenshotManager: ScreenshotManager
     private lateinit var engine: EmulationEngine
 
     private var currentScreen by mutableStateOf(AppScreen.HOME)
@@ -100,12 +104,17 @@ class MainActivity : ComponentActivity() {
         biosManager = BiosManager(this, appSettings)
         saveSyncManager = SaveSyncManager(this, appSettings)
         saveStateManager = SaveStateManager(this)
+        cheatManager = CheatManager(this)
+        screenshotManager = ScreenshotManager(this)
         engine = EmulationEngine(
+            context = this,
             settings = appSettings,
             romLibrary = romLibrary,
             biosManager = biosManager,
             saveSyncManager = saveSyncManager,
             saveStateManager = saveStateManager,
+            cheatManager = cheatManager,
+            screenshotManager = screenshotManager,
         )
 
         legacyCopyBytes = romLibrary.legacyStorageBytes()
@@ -114,6 +123,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val coreVersion = engine.getCoreVersion()
+        val gbPalettePresets = engine.getGbPalettePresets()
 
         setContent {
             MgbaTheme {
@@ -193,6 +203,9 @@ class MainActivity : ComponentActivity() {
                             appSettings = appSettings,
                             coreVersion = coreVersion,
                             legacyCopyBytes = legacyCopyBytes,
+                            gbPalettePresets = gbPalettePresets,
+                            onGbPaletteSelected = { engine.applyGbPalette(it) },
+                            onSgbBordersChanged = { engine.applySgbBorders(it) },
                             onBack = {
                                 currentScreen = previousScreen
                                 if (currentScreen == AppScreen.EMULATOR && !emuMenuOpen) {

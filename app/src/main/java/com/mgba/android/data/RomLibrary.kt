@@ -30,6 +30,8 @@ data class RomEntry(
     val lastPlayedMs: Long = 0L,
     val hasRtc: Boolean = false,
     val isLocalLegacy: Boolean = false,
+    val parentTreeUri: String = "",
+    val parentDocId: String = "",
 )
 
 class RomLibrary(
@@ -116,6 +118,60 @@ class RomLibrary(
             context.contentResolver.openFileDescriptor(uri, "r") ?: return -1
         }
         return pfd.detachFd()
+    }
+
+    /**
+     * Looks for a matching `<romBaseName>.ips` or `<romBaseName>.ups` file next to the ROM
+     * (case-insensitive) and returns Pair(fileName, detachedReadOnlyFd). Never modifies the ROM.
+     */
+    fun openMatchingPatchFd(entry: RomEntry): Pair<String, Int>? {
+        val targets = listOf("${entry.baseName}.ips", "${entry.baseName}.ups")
+        if (entry.isLocalLegacy) {
+            for (target in targets) {
+                val match = legacyRomsDir.listFiles()?.firstOrNull {
+                    it.isFile && it.name.equals(target, ignoreCase = true)
+                }
+                if (match != null) {
+                    val pfd = runCatching {
+                        android.os.ParcelFileDescriptor.open(
+                            match,
+                            android.os.ParcelFileDescriptor.MODE_READ_ONLY,
+                        )
+                    }.getOrNull() ?: continue
+                    return match.name to pfd.detachFd()
+                }
+            }
+            return null
+        }
+
+        val treeStr = entry.parentTreeUri
+        val parentDoc = entry.parentDocId
+        if (treeStr.isBlank() || parentDoc.isBlank()) return null
+
+        val treeUri = runCatching { Uri.parse(treeStr) }.getOrNull() ?: return null
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDoc)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+
+        return runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: continue
+                    val mime = cursor.getString(2) ?: ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    if (targets.any { it.equals(name, ignoreCase = true) }) {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        val pfd = context.contentResolver.openFileDescriptor(docUri, "r") ?: continue
+                        return@runCatching name to pfd.detachFd()
+                    }
+                }
+            }
+            null
+        }.getOrNull()
     }
 
     /**
@@ -251,6 +307,8 @@ class RomLibrary(
                             lastPlayedMs = prev?.lastPlayedMs ?: 0L,
                             hasRtc = prev?.hasRtc ?: false,
                             isLocalLegacy = false,
+                            parentTreeUri = treeUri.toString(),
+                            parentDocId = parentDocId,
                         )
                     }
                 }
@@ -338,6 +396,8 @@ class RomLibrary(
                                 lastPlayedMs = o.optLong("lastPlayedMs", 0L),
                                 hasRtc = o.optBoolean("hasRtc", false),
                                 isLocalLegacy = false,
+                                parentTreeUri = o.optString("parentTreeUri", ""),
+                                parentDocId = o.optString("parentDocId", ""),
                             )
                         )
                     }
@@ -367,6 +427,8 @@ class RomLibrary(
                     put("lastPlayedMs", e.lastPlayedMs)
                     put("hasRtc", e.hasRtc)
                     put("isLocalLegacy", e.isLocalLegacy)
+                    put("parentTreeUri", e.parentTreeUri)
+                    put("parentDocId", e.parentDocId)
                 }
             )
         }

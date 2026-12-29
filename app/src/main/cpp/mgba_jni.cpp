@@ -370,4 +370,151 @@ Java_com_mgba_android_emu_MgbaNative_nativeGetVersion(JNIEnv* env, jobject) {
     return env->NewStringUTF(buf);
 }
 
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetPendingPatchFd(JNIEnv*, jobject, jlong handle, jint patchFd) {
+    mgba_bridge_set_pending_patch_fd(fromHandle(handle), static_cast<int>(patchFd));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeWasPatchApplied(JNIEnv*, jobject, jlong handle) {
+    return mgba_bridge_was_patch_applied(fromHandle(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeClearCheats(JNIEnv*, jobject, jlong handle) {
+    mgba_bridge_clear_cheats(fromHandle(handle));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeAddCheat(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jstring name,
+    jstring code,
+    jint type,
+    jboolean enabled
+) {
+    MgbaBridge* bridge = fromHandle(handle);
+    if (!bridge || !code) return JNI_FALSE;
+    const char* nameC = name ? env->GetStringUTFChars(name, nullptr) : nullptr;
+    const char* codeC = env->GetStringUTFChars(code, nullptr);
+    bool ok = mgba_bridge_add_cheat(bridge, nameC, codeC, static_cast<int>(type), enabled == JNI_TRUE);
+    if (nameC) env->ReleaseStringUTFChars(name, nameC);
+    if (codeC) env->ReleaseStringUTFChars(code, codeC);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeHasRumble(JNIEnv*, jobject, jlong handle) {
+    return mgba_bridge_has_rumble(fromHandle(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeHasRotation(JNIEnv*, jobject, jlong handle) {
+    return mgba_bridge_has_rotation(fromHandle(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeHasSolar(JNIEnv*, jobject, jlong handle) {
+    return mgba_bridge_has_solar(fromHandle(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeConsumeRumble(JNIEnv*, jobject, jlong handle) {
+    return static_cast<jfloat>(mgba_bridge_consume_rumble(fromHandle(handle)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetRotation(
+    JNIEnv*,
+    jobject,
+    jlong handle,
+    jint tiltX,
+    jint tiltY,
+    jint gyroZ
+) {
+    mgba_bridge_set_rotation(
+        fromHandle(handle),
+        static_cast<int32_t>(tiltX),
+        static_cast<int32_t>(tiltY),
+        static_cast<int32_t>(gyroZ)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetSolarLevel(JNIEnv*, jobject, jlong handle, jint level) {
+    mgba_bridge_set_solar_level(fromHandle(handle), static_cast<int>(level));
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetGbOptions(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jstring model,
+    jint paletteIndex,
+    jboolean sgbBorders
+) {
+    MgbaBridge* bridge = fromHandle(handle);
+    if (!bridge) return;
+    const char* modelC = model ? env->GetStringUTFChars(model, nullptr) : nullptr;
+    mgba_bridge_set_gb_options(bridge, modelC, static_cast<int>(paletteIndex), sgbBorders == JNI_TRUE);
+    if (modelC) env->ReleaseStringUTFChars(model, modelC);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetGbPalette(JNIEnv*, jobject, jlong handle, jint paletteIndex) {
+    mgba_bridge_set_gb_palette(fromHandle(handle), static_cast<int>(paletteIndex));
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeSetSgbBorders(JNIEnv*, jobject, jlong handle, jboolean enabled) {
+    mgba_bridge_set_sgb_borders(fromHandle(handle), enabled == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeGetGbPaletteCount(JNIEnv*, jobject) {
+    return static_cast<jint>(mgba_bridge_get_gb_palette_count());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeGetGbPaletteName(JNIEnv* env, jobject, jint index) {
+    char buf[64] = {0};
+    if (!mgba_bridge_get_gb_palette_name(static_cast<int>(index), buf, sizeof(buf))) {
+        return env->NewStringUTF("");
+    }
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeGetGbPaletteSwatch(JNIEnv* env, jobject, jint index) {
+    uint32_t colors[4] = {0};
+    if (!mgba_bridge_get_gb_palette_swatch(static_cast<int>(index), colors)) {
+        return nullptr;
+    }
+    jintArray out = env->NewIntArray(4);
+    if (!out) return nullptr;
+    jint tmp[4];
+    for (int i = 0; i < 4; ++i) tmp[i] = static_cast<jint>(colors[i]);
+    env->SetIntArrayRegion(out, 0, 4, tmp);
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeRewindAppend(JNIEnv*, jobject, jlong handle) {
+    mgba_bridge_rewind_append(fromHandle(handle));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeRewindStep(JNIEnv*, jobject, jlong handle, jint count) {
+    if (count <= 0) return JNI_FALSE;
+    return mgba_bridge_rewind_step(fromHandle(handle), static_cast<unsigned>(count)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mgba_android_emu_MgbaNative_nativeRewindAvailable(JNIEnv*, jobject, jlong handle) {
+    return static_cast<jint>(mgba_bridge_rewind_available(fromHandle(handle)));
+}
+
 } // extern "C"

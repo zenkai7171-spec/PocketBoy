@@ -90,6 +90,35 @@ class MgbaNative {
     fun getLastError(): String = if (handle != 0L) nativeGetLastError(handle) else "Not initialized"
     fun getVersion(): String = nativeGetVersion()
 
+    fun setPendingPatchFd(patchFd: Int) { if (handle != 0L) nativeSetPendingPatchFd(handle, patchFd) }
+    fun wasPatchApplied(): Boolean = handle != 0L && nativeWasPatchApplied(handle)
+
+    fun clearCheats() { if (handle != 0L) nativeClearCheats(handle) }
+    fun addCheat(name: String, code: String, type: Int, enabled: Boolean): Boolean =
+        handle != 0L && nativeAddCheat(handle, name, code, type, enabled)
+
+    fun hasRumble(): Boolean = handle != 0L && nativeHasRumble(handle)
+    fun hasRotation(): Boolean = handle != 0L && nativeHasRotation(handle)
+    fun hasSolar(): Boolean = handle != 0L && nativeHasSolar(handle)
+    fun consumeRumble(): Float = if (handle != 0L) nativeConsumeRumble(handle) else 0f
+    fun setRotation(tiltX: Int, tiltY: Int, gyroZ: Int) {
+        if (handle != 0L) nativeSetRotation(handle, tiltX, tiltY, gyroZ)
+    }
+    fun setSolarLevel(level: Int) { if (handle != 0L) nativeSetSolarLevel(handle, level) }
+
+    fun setGbOptions(model: String, paletteIndex: Int, sgbBorders: Boolean) {
+        if (handle != 0L) nativeSetGbOptions(handle, model, paletteIndex, sgbBorders)
+    }
+    fun setGbPalette(paletteIndex: Int) { if (handle != 0L) nativeSetGbPalette(handle, paletteIndex) }
+    fun setSgbBorders(enabled: Boolean) { if (handle != 0L) nativeSetSgbBorders(handle, enabled) }
+    fun getGbPaletteCount(): Int = nativeGetGbPaletteCount()
+    fun getGbPaletteName(index: Int): String = nativeGetGbPaletteName(index)
+    fun getGbPaletteSwatch(index: Int): IntArray? = nativeGetGbPaletteSwatch(index)
+
+    fun rewindAppend() { if (handle != 0L) nativeRewindAppend(handle) }
+    fun rewindStep(count: Int): Boolean = handle != 0L && nativeRewindStep(handle, count)
+    fun rewindAvailable(): Int = if (handle != 0L) nativeRewindAvailable(handle) else 0
+
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeLoadRom(
@@ -137,6 +166,25 @@ class MgbaNative {
     private external fun nativeGetGameCode(handle: Long): String
     private external fun nativeGetLastError(handle: Long): String
     private external fun nativeGetVersion(): String
+    private external fun nativeSetPendingPatchFd(handle: Long, patchFd: Int)
+    private external fun nativeWasPatchApplied(handle: Long): Boolean
+    private external fun nativeClearCheats(handle: Long)
+    private external fun nativeAddCheat(handle: Long, name: String, code: String, type: Int, enabled: Boolean): Boolean
+    private external fun nativeHasRumble(handle: Long): Boolean
+    private external fun nativeHasRotation(handle: Long): Boolean
+    private external fun nativeHasSolar(handle: Long): Boolean
+    private external fun nativeConsumeRumble(handle: Long): Float
+    private external fun nativeSetRotation(handle: Long, tiltX: Int, tiltY: Int, gyroZ: Int)
+    private external fun nativeSetSolarLevel(handle: Long, level: Int)
+    private external fun nativeSetGbOptions(handle: Long, model: String, paletteIndex: Int, sgbBorders: Boolean)
+    private external fun nativeSetGbPalette(handle: Long, paletteIndex: Int)
+    private external fun nativeSetSgbBorders(handle: Long, enabled: Boolean)
+    private external fun nativeGetGbPaletteCount(): Int
+    private external fun nativeGetGbPaletteName(index: Int): String
+    private external fun nativeGetGbPaletteSwatch(index: Int): IntArray?
+    private external fun nativeRewindAppend(handle: Long)
+    private external fun nativeRewindStep(handle: Long, count: Int): Boolean
+    private external fun nativeRewindAvailable(handle: Long): Int
 
     companion object {
         const val PLATFORM_NONE = -1

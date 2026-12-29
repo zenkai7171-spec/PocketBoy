@@ -13,19 +13,25 @@ A lightweight Kotlin + Jetpack Compose (Material 3) Android frontend for **GBA, 
 - **Auto-flush on Pause:** Immediately flushes SRAM/Flash/EEPROM and RTC footers to disk whenever the app pauses, opens the in-game menu, or closes a ROM.
 - **RTC Clock Support:** Live system wall-clock RTC enabled automatically for supported GBA and GB/GBC cartridges, with an in-game `RTC Active` indicator.
 - **Optional GBA BIOS Picker:** Import a 16 KB `gba_bios.bin` with size validation and SHA-1 verification (retail vs. custom), plus toggles for **Use GBA BIOS** and **Skip BIOS boot intro**.
-- **Audio & Fast-Forward:** Low-latency 48 kHz stereo `AudioTrack` output (master clock for accurate ~59.7 fps timing with dynamic `SOUNDBIAS` sample-rate tracking), **Mute on fast-forward** toggle, and selectable speed (`2×`, `3×`, `4×`, `Max`).
+- **Audio & Fast-Forward:** Low-latency 48 kHz stereo **Oboe (AAudio)** output in C++ (`PerformanceMode::LowLatency`, `SharingMode::Exclusive` with automatic `Shared` fallback) fed directly from `libmgba` via a lock-free ring buffer (master clock for accurate ~59.7275 Hz timing with dynamic `SOUNDBIAS` sample-rate tracking), **Mute on fast-forward** toggle, and selectable speed (`2×`, `3×`, `4×`, `Max`).
+- **Cheats:** In-game **Cheats** menu stored per ROM with individual enable/disable toggles, supporting **GameShark**, **Action Replay**, **CodeBreaker**, and **Game Genie** codes (plus `Auto` detection).
+- **Automatic Soft-Patching:** Automatically applies matching `.ips` or `.ups` patch files located next to the selected ROM in SAF without modifying the original ROM.
+- **Cartridge Peripherals:** Maps `mPERIPH_RUMBLE` to Android `Vibrator` (amplitude-scaled pulses), `mPERIPH_ROTATION` to `SensorManager` accelerometer tilt & gyroscope Z, and adds a live **Solar sensor** brightness slider (`0–10`) in the pause menu when supported by the loaded game.
+- **Game Boy / Game Boy Color:** Hardware model selector (`Auto`, `DMG`, `CGB`, `AGB`), DMG color palette presets with 4-color swatch previews, and optional live **Super Game Boy borders** (`256×224`).
+- **Rewind & Screenshots:** Ring-buffer **Rewind** (holdable `Rew` button in the quick bar, toggleable in Settings) and one-tap PNG **Screenshot** capture saved to `Pictures/PocketBoy`.
 - **Save States:** 6 slots per game in desktop-mGBA-compatible `.ss` format with native aspect-ratio PNG screenshot thumbnails (3:2 GBA / 10:9 GB/GBC), quick Save/Load actions, and delete confirmation dialogs.
 - **Display:** Hardware-accelerated OpenGL ES 2.0 renderer with centered native aspect ratio (3:2 / 10:9), nearest-neighbor or bilinear filtering, subtle LCD pixel grid shader, GBA color correction shader, and optional **VSync** toggle (default OFF; sets `eglSwapInterval` on the GL render thread only and `0` during Fast-Forward).
 - **Controls:** Responsive multi-touch gamepad with portrait handheld and immersive fullscreen landscape overlay layouts, full-sized thumb-friendly controls (168.dp D-pad, diagonally staggered 72.dp A/B buttons, 112×48.dp GBA shoulders, 88×36.dp SELECT/START) inside `safeDrawingPadding()`, invisible `14.dp` touch slop padding, continuous 8-way diagonal D-pad sliding, adjustable opacity & button scale (`75%–135%`), and haptic feedback.
 
 ## Architecture
 
-- `third_party/mgba/` — Upstream mGBA `0.11.0` submodule built via `CMakeLists.txt` (`LIBMGBA_ONLY=ON`, dependency-free static library, `-O3`, 16 KB page-aligned).
-- `app/src/main/cpp/mgba_bridge.{h,c}` — Native C bridge wrapping `mCore`, `mAudioBuffer` + `mAudioResampler`, `mCoreLoadForeignConfig`, live RTC, battery save + RTC flush, save states, and double-buffered RGBA video.
-- `app/src/main/cpp/mgba_jni.cpp` — JNI exports including `nativeLoadRomFd` (`VFileFromFD`) and zero-allocation `glTexSubImage2D` texture upload.
+- `third_party/mgba/` — Upstream mGBA `0.11.0` submodule built via `CMakeLists.txt` (`LIBMGBA_ONLY=ON`, dependency-free static library, `-O3 -flto=thin`, 16 KB page-aligned).
+- `app/src/main/cpp/oboe_audio.{h,cpp}` — Google Oboe `1.11.2` (AAudio) low-latency stereo output stream and lock-free SPSC ring buffer.
+- `app/src/main/cpp/mgba_bridge.{h,c}` — Native C bridge wrapping `mCore`, `mAudioBuffer` + `mAudioResampler`, cheats, IPS/UPS patching, rumble/rotation/solar peripherals, GB/GBC/SGB options, rewind ring buffer, live RTC, battery save + RTC flush, save states, and double-buffered RGBA video.
+- `app/src/main/cpp/mgba_jni.cpp` — JNI exports including `nativeLoadRomFd` (`VFileFromFD`), Oboe audio lifecycle, and zero-allocation `glTexSubImage2D` texture upload.
 - `app/src/main/java/com/mgba/android/` *(namespace kept for JNI compatibility)*
-  - `emu/` — `MgbaNative`, `EmulationEngine`, `EmulationSurfaceView`
-  - `data/` — `AppSettings`, `BiosManager`, `RomLibrary`, `SaveSyncManager`, `SaveStateManager`
+  - `emu/` — `MgbaNative`, `EmulationEngine`, `EmulationSurfaceView`, `PeripheralController`
+  - `data/` — `AppSettings`, `BiosManager`, `CheatManager`, `RomLibrary`, `SaveSyncManager`, `SaveStateManager`, `ScreenshotManager`
   - `ui/` — `HomeScreen`, `EmulatorScreen`, `SettingsScreen`, `TouchControls`, `theme/Theme`
 
 ## Build Requirements
@@ -43,7 +49,7 @@ git submodule update --init --recursive
 gradle assembleRelease
 ```
 
-The single `arm64-v8a` release APK (R8-shrunk, resource-shrunk, 16 KB page-aligned) is generated at `app/build/outputs/apk/release/app-release.apk` (~3.5 MB).
+The single `arm64-v8a` release APK (R8-shrunk, resource-shrunk, ThinLTO, 16 KB page-aligned) is generated at `app/build/outputs/apk/release/app-release.apk` (~4.9 MB).
 
 > Note: The `release` build type currently uses the debug signing keystore for convenient sideloading; replace `signingConfig` with your own keystore before public distribution.
 
